@@ -1,0 +1,926 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/jordanbyron/prguide/internal/diff"
+	"github.com/jordanbyron/prguide/internal/hunk"
+	"github.com/jordanbyron/prguide/internal/review"
+	"github.com/jordanbyron/prguide/internal/rex"
+)
+
+func where(path string, side diff.Side, line int) string {
+	if side == diff.Old {
+		return fmt.Sprintf("%s:%d (old)", path, line)
+	}
+	return fmt.Sprintf("%s:%d", path, line)
+}
+
+func concernLine(c review.Concern) string {
+	tags := []string{kindOf(c)}
+	if c.Severity != "" {
+		tags = append(tags, c.Severity)
+	}
+	return fmt.Sprintf("%s [%s] %s  %s", c.ID, strings.Join(tags, ", "), where(c.Path, c.Side, c.Line), c.Note)
+}
+
+func kindOf(c review.Concern) string {
+	if c.Kind == "" {
+		return "bug"
+	}
+	return c.Kind
+}
+
+func commentLine(c review.Comment) string {
+	return fmt.Sprintf("%s (%s, %s) %s  %s", c.ID, c.Author, standing(c), where(c.Path, c.Side, c.Line), c.Body)
+}
+
+// standing says whether a comment will be posted.
+func standing(c review.Comment) string {
+	if c.Approved {
+		return "approved"
+	}
+	return "pending"
+}
+
+// The marks label prguide's notes in the viewer, which is also how sync tells
+// its own stray notes from ones another tool left in the same session.
+const (
+	concernMark = " · concern"
+	commentMark = " · comment"
+)
+
+func concernNote(c review.Concern) hunk.Note {
+	label := c.ID + concernMark
+	if c.Kind != "" {
+		label = c.ID + " · " + c.Kind + concernMark
+	}
+	if c.Severity != "" {
+		label += " · " + c.Severity
+	}
+	if c.Source != "" {
+		label += " · " + c.Source
+	}
+	return hunk.Note{Path: c.Path, Side: c.Side, Line: c.Line, Label: label, Body: c.Note}
+}
+
+func commentNote(c review.Comment) hunk.Note {
+	return hunk.Note{Path: c.Path, Side: c.Side, Line: c.Line, Label: c.ID + commentMark + " · " + standing(c), Body: c.Body}
+}
+
+// showComment puts the comment's current text in the viewer and takes down
+// the note it replaces. The new note goes up first, so the viewer's report
+// that the old one was removed finds no comment still pointing at it.
+func (s *session) showComment(ctx context.Context, id string) {
+	defer s.lockNotes()()
+	if !s.viewer.Running(ctx) {
+		return
+	}
+	r, err := s.store.Load()
+	if err != nil {
+		return
+	}
+	c, err := r.Comment(id)
+	if err != nil || !r.ShowsComment(*c) {
+		return
+	}
+	noteID, err := s.viewer.PutNote(ctx, commentNote(*c))
+	if err != nil {
+		return
+	}
+	old := c.NoteID
+	_, _ = s.store.Update(func(r *review.Review) error {
+		if c, err := r.Comment(id); err == nil {
+			c.NoteID = noteID
+		}
+		return nil
+	})
+	_ = s.viewer.RemoveNote(ctx, old)
+}
+
+// hide takes notes off the screen without dropping what they stand for. The
+// review forgets each note before the viewer removes it, so the viewer's
+// report of the removal is not taken for the person deleting a comment.
+func (s *session) hide(ctx context.Context, noteIDs []string) {
+	noteIDs = slices.DeleteFunc(noteIDs, func(id string) bool { return id == "" })
+	if len(noteIDs) == 0 {
+		return
+	}
+	_, _ = s.store.Update(func(r *review.Review) error {
+		for i := range r.Concerns {
+			if slices.Contains(noteIDs, r.Concerns[i].NoteID) {
+				r.Concerns[i].NoteID = ""
+			}
+		}
+		for i := range r.Comments {
+			if slices.Contains(noteIDs, r.Comments[i].NoteID) {
+				r.Comments[i].NoteID = ""
+			}
+		}
+		return nil
+	})
+	for _, id := range noteIDs {
+		_ = s.viewer.RemoveNote(ctx, id)
+	}
+}
+
+// lockNotes makes this process the only one putting notes in the viewer and
+// returns the unlock. A key press in the viewer and an agent's command often
+// sync at the same moment, and two of them would each put up the same note.
+// The viewer has no lock of its own, hence a file; a holder may lock again.
+func (s *session) lockNotes() (unlock func()) {
+	if s.notesLock != nil {
+		return func() {}
+	}
+	lock, err := os.OpenFile(filepath.Join(s.folder.Dir, "notes.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return func() {}
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		_ = lock.Close()
+		return func() {}
+	}
+	s.notesLock = lock
+	return func() {
+		s.notesLock = nil
+		_ = lock.Close()
+	}
+}
+
+func (s *session) showConcern(ctx context.Context, c review.Concern) {
+	defer s.lockNotes()()
+	if !s.viewer.Running(ctx) {
+		return
+	}
+	// Another command may have shown this concern while this one waited for
+	// the lock, so the note to replace is read now.
+	r, err := s.store.Load()
+	if err != nil {
+		return
+	}
+	at := slices.IndexFunc(r.Concerns, func(saved review.Concern) bool { return saved.ID == c.ID })
+	if at < 0 || !r.ShowsConcern(r.Concerns[at]) {
+		return
+	}
+	c = r.Concerns[at]
+	noteID, err := s.viewer.PutNote(ctx, concernNote(c))
+	if err != nil {
+		return
+	}
+	_, _ = s.store.Update(func(r *review.Review) error {
+		for i := range r.Concerns {
+			if r.Concerns[i].ID == c.ID {
+				r.Concerns[i].NoteID = noteID
+			}
+		}
+		return nil
+	})
+	_ = s.viewer.RemoveNote(ctx, c.NoteID)
+}
+
+func (a *App) concernCommand() *cobra.Command {
+	cmd := &cobra.Command{Use: "concern", Short: "File and list what the person should look hard at"}
+
+	var file, side, kind, severity, note, source string
+	var line int
+	add := &cobra.Command{
+		Use:   "add",
+		Short: "File a concern on a line of the diff",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			files, err := s.files()
+			if err != nil {
+				return err
+			}
+			parsedSide, err := diff.ParseSide(side)
+			if err != nil {
+				return err
+			}
+			text, err := a.body(note, cmd.Flags().Changed("note"))
+			if err != nil {
+				return err
+			}
+			var added review.Concern
+			_, err = s.store.Update(func(r *review.Review) error {
+				if source == "" {
+					source = r.Reviewer.Harness
+				}
+				added, err = r.AddConcern(review.Concern{
+					Path: file, Line: line, Side: parsedSide, Note: text, Kind: kind, Severity: severity, Source: source,
+				}, files)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			s.showConcern(cmd.Context(), added)
+			write(a.Stdout, "Filed %s\n", concernLine(added))
+			return nil
+		},
+	}
+	add.Flags().StringVar(&file, "file", "", "path of the changed file")
+	add.Flags().IntVar(&line, "line", 0, "line number the concern is about")
+	add.Flags().StringVar(&side, "side", "new", "new for the changed file, old for a removed line")
+	add.Flags().StringVar(&kind, "kind", "bug", "bug, design or question")
+	add.Flags().StringVar(&severity, "severity", "", "high, medium or low; low is a nit, folded until the person asks")
+	add.Flags().StringVar(&note, "note", "", "what could go wrong (- or omitted reads standard input)")
+	add.Flags().StringVar(&source, "source", "", "who found it (default: the reviewer harness)")
+	_ = add.MarkFlagRequired("file")
+	_ = add.MarkFlagRequired("line")
+
+	var wait, asJSON bool
+	list := &cobra.Command{
+		Use:   "list",
+		Short: "List the concerns",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			r, err := s.store.Load()
+			if err != nil {
+				return err
+			}
+			for wait && r.Reviewer.Harness != "" && !r.Reviewer.Done {
+				select {
+				case <-cmd.Context().Done():
+					return cmd.Context().Err()
+				case <-time.After(2 * time.Second):
+				}
+				if r, err = s.store.Load(); err != nil {
+					return err
+				}
+			}
+			if asJSON {
+				return json.NewEncoder(a.Stdout).Encode(r.Concerns)
+			}
+			if len(r.Concerns) == 0 {
+				write(a.Stdout, "No concerns.\n")
+			}
+			for _, c := range r.Concerns {
+				write(a.Stdout, "%s (step %d)\n", concernLine(c), c.Step)
+			}
+			if r.Reviewer.Harness != "" && !r.Reviewer.Done {
+				write(a.Stdout, "\n%s is still reviewing; --wait waits for it.\n", r.Reviewer.Harness)
+				return nil
+			}
+			if wait {
+				return s.say(a.Stdout, r, "comments")
+			}
+			return nil
+		},
+	}
+	list.Flags().BoolVar(&wait, "wait", false, "wait until the reviewer has finished, then say what to do next")
+	list.Flags().BoolVar(&asJSON, "json", false, "print JSON")
+
+	cmd.AddCommand(add, list, &cobra.Command{
+		Use:   "rm <id>",
+		Short: "Drop a concern",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			var removed review.Concern
+			if _, err := s.store.Update(func(r *review.Review) error {
+				removed, err = r.RemoveConcern(args[0])
+				return err
+			}); err != nil {
+				return err
+			}
+			_ = s.viewer.RemoveNote(cmd.Context(), removed.NoteID)
+			write(a.Stdout, "Dropped %s\n", removed.ID)
+			return nil
+		},
+	}, &cobra.Command{
+		Use:   "done",
+		Short: "Say the reviewer has filed everything it found",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			r, err := s.store.Update(func(r *review.Review) error {
+				r.Reviewer.Done = true
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			write(a.Stdout, "Recorded %d concerns. You are finished.\n", len(r.Concerns))
+			// The reviewer's work is done and the guide is the one to talk
+			// to, so its pane goes. This comes last: the command may be
+			// running in that pane.
+			if opened := loadPanes(s.folder); opened.Reviewer != "" && !s.cfg.Layout.KeepReviewer {
+				closing := opened.Reviewer
+				opened.Reviewer = ""
+				if data, err := json.MarshalIndent(opened, "", "  "); err == nil {
+					_ = os.WriteFile(panesPath(s.folder), data, 0o644)
+				}
+				_ = rex.Close(cmd.Context(), a.Run, closing)
+			}
+			return nil
+		},
+	})
+	return cmd
+}
+
+func (a *App) commentCommand() *cobra.Command {
+	cmd := &cobra.Command{Use: "comment", Short: "Draft, edit and list the comments to post"}
+
+	var file, side, body, author, from string
+	var line, startLine int
+	var edit bool
+	add := &cobra.Command{
+		Use:   "add",
+		Short: "Draft a review comment on a line of the diff",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			s, err := a.open(ctx)
+			if err != nil {
+				return err
+			}
+			files, err := s.files()
+			if err != nil {
+				return err
+			}
+			parsedSide, err := diff.ParseSide(side)
+			if err != nil {
+				return err
+			}
+			// What a person writes in their editor is theirs.
+			if edit && !cmd.Flags().Changed("author") {
+				author = "user"
+			}
+			draft := review.Comment{Path: file, Line: line, StartLine: startLine, Side: parsedSide, Author: author}
+			switch {
+			case from != "" && (file != "" || line != 0 || cmd.Flags().Changed("side")):
+				return errors.New("--from takes the concern's file, line and side: leave --file, --line and --side out")
+			case from != "":
+				r, err := s.store.Load()
+				if err != nil {
+					return err
+				}
+				concern, err := r.Concern(from)
+				if err != nil {
+					return err
+				}
+				draft.Path, draft.Line, draft.Side = concern.Path, concern.Line, concern.Side
+			case file == "" || line == 0:
+				return errors.New("say where the comment goes: --file and --line, or --from with a concern's id")
+			}
+			if err := review.CheckRange(files, draft.Path, draft.Side, draft.StartLine, draft.Line); err != nil {
+				return err
+			}
+			if edit {
+				if draft.Body, err = a.editText(ctx, s, "new-comment", body, anchorHelp(files, draft)); err != nil {
+					return err
+				}
+				if draft.Body == "" {
+					write(a.Stdout, "Nothing written, so no comment was added.\n")
+					return nil
+				}
+			} else if draft.Body, err = a.body(body, cmd.Flags().Changed("body")); err != nil {
+				return err
+			}
+			var added review.Comment
+			if _, err := s.store.Update(func(r *review.Review) error {
+				added, err = r.AddComment(draft, files)
+				return err
+			}); err != nil {
+				return err
+			}
+			s.showComment(ctx, added.ID)
+			write(a.Stdout, "Drafted %s\n", commentLine(added))
+			return nil
+		},
+	}
+	add.Flags().StringVar(&file, "file", "", "path of the changed file")
+	add.Flags().IntVar(&line, "line", 0, "line the comment sits on")
+	add.Flags().IntVar(&startLine, "start-line", 0, "first line, for a comment that spans several")
+	add.Flags().StringVar(&side, "side", "new", "new for the changed file, old for a removed line")
+	add.Flags().StringVar(&body, "body", "", "the comment (- or omitted reads standard input)")
+	add.Flags().StringVar(&author, "author", "agent", "who wrote it: agent or user")
+	add.Flags().BoolVar(&edit, "edit", false, "write the comment in your editor")
+	add.Flags().StringVar(&from, "from", "", "put the comment on the line of this concern")
+
+	var asJSON bool
+	list := &cobra.Command{
+		Use:   "list",
+		Short: "List the comments, approved and pending",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			a.sync(cmd.Context(), s)
+			r, err := s.store.Load()
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return json.NewEncoder(a.Stdout).Encode(r.Comments)
+			}
+			if len(r.Comments) == 0 {
+				write(a.Stdout, "No comments drafted.\n")
+			}
+			for _, c := range r.Comments {
+				write(a.Stdout, "%s\n\n", commentLine(c))
+			}
+			return nil
+		},
+	}
+	list.Flags().BoolVar(&asJSON, "json", false, "print JSON")
+
+	var setBody string
+	set := &cobra.Command{
+		Use:   "set <id>",
+		Short: "Replace a comment's text",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			text, err := a.body(setBody, cmd.Flags().Changed("body"))
+			if err != nil {
+				return err
+			}
+			return a.rewrite(cmd.Context(), s, args[0], text, false)
+		},
+	}
+	set.Flags().StringVar(&setBody, "body", "", "the new text (- or omitted reads standard input)")
+
+	var note string
+	editCmd := &cobra.Command{
+		Use:   "edit [id]",
+		Short: "Open a comment in your editor, in a Rex pane beside the viewer",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			s, err := a.open(ctx)
+			if err != nil {
+				return err
+			}
+			id := note
+			if len(args) == 1 {
+				id = args[0]
+			}
+			if id == "" {
+				return fmt.Errorf("say which comment: an id, or --note with a viewer note id")
+			}
+			c, created, err := a.commentFor(ctx, s, id)
+			if err != nil {
+				return err
+			}
+			files, err := s.files()
+			if err != nil {
+				return err
+			}
+			text, err := a.editText(ctx, s, c.ID, c.Body, anchorHelp(files, c))
+			if err != nil {
+				if created {
+					_, _ = s.store.Update(func(r *review.Review) error {
+						_, err := r.RemoveComment(c.ID)
+						return err
+					})
+				}
+				return err
+			}
+			return a.rewrite(ctx, s, c.ID, text, true)
+		},
+	}
+	editCmd.Flags().StringVar(&note, "note", "", "the viewer's id for the note to edit")
+
+	cmd.AddCommand(add, list, set, editCmd, a.approveCommand(), &cobra.Command{
+		Use:   "rm <id>",
+		Short: "Drop a comment",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			return a.rewrite(cmd.Context(), s, args[0], "", false)
+		},
+	})
+	return cmd
+}
+
+func (a *App) approveCommand() *cobra.Command {
+	var all, undo, toggle bool
+	var step int
+	cmd := &cobra.Command{
+		Use:   "approve [id...]",
+		Short: "Mark comments as ones to post, or with --undo as drafts to hold back",
+		Long: `Mark comments as ones to post, or with --undo as drafts to hold back.
+
+Only approved comments are posted when the review is submitted. Name the
+comments, or take every one with --all or every one in a step with --step.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			s, err := a.open(ctx)
+			if err != nil {
+				return err
+			}
+			if len(args) == 0 && !all && !cmd.Flags().Changed("step") {
+				return errors.New("say which comments: their ids, --step N or --all")
+			}
+			// A note the person just wrote in the viewer counts too.
+			a.sync(ctx, s)
+			var changed []string
+			r, err := s.store.Update(func(r *review.Review) error {
+				if r.Phase == review.Submitted {
+					return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
+				}
+				if cmd.Flags().Changed("step") && (step < 1 || step > len(r.Steps)) {
+					return fmt.Errorf("there is no step %d: the review has %d", step, len(r.Steps))
+				}
+				changed = nil
+				seen := map[string]bool{}
+				mark := func(c *review.Comment) {
+					if seen[c.ID] {
+						return
+					}
+					seen[c.ID] = true
+					want := !undo
+					if toggle {
+						want = !c.Approved
+					}
+					if c.Approved != want {
+						c.Approved = want
+						changed = append(changed, c.ID)
+					}
+				}
+				for _, id := range args {
+					c, err := r.Comment(id)
+					if err != nil {
+						return err
+					}
+					mark(c)
+				}
+				for i := range r.Comments {
+					if all || r.Comments[i].Step == step && step != 0 {
+						mark(&r.Comments[i])
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			// The note's label says where the comment stands.
+			for _, id := range changed {
+				s.showComment(ctx, id)
+			}
+			approved := len(r.Approved())
+			write(a.Stdout, "%d changed. %d approved to post, %d pending.\n", len(changed), approved, len(r.Comments)-approved)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&all, "all", false, "every comment")
+	cmd.Flags().IntVar(&step, "step", 0, "every comment in this step")
+	cmd.Flags().BoolVar(&undo, "undo", false, "make them pending again")
+	cmd.Flags().BoolVar(&toggle, "toggle", false, "flip each one")
+	_ = cmd.Flags().MarkHidden("toggle")
+	return cmd
+}
+
+// rewrite gives a comment new text; empty text drops the comment. Text the
+// person wrote in their editor is approved; text an agent wrote is pending
+// until they approve it, even when the comment was approved before.
+func (a *App) rewrite(ctx context.Context, s *session, id, text string, byPerson bool) error {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		var removed review.Comment
+		if _, err := s.store.Update(func(r *review.Review) (err error) {
+			removed, err = r.RemoveComment(id)
+			return err
+		}); err != nil {
+			return err
+		}
+		_ = s.viewer.RemoveNote(ctx, removed.NoteID)
+		write(a.Stdout, "Dropped %s\n", removed.ID)
+		return nil
+	}
+	changed, pending := false, false
+	if _, err := s.store.Update(func(r *review.Review) error {
+		c, err := r.Comment(id)
+		if err != nil {
+			return err
+		}
+		rewritten := c.Body != text
+		was := c.Approved
+		// Text the person kept in their editor is text they have read.
+		if rewritten || byPerson {
+			c.Approved = byPerson
+		}
+		pending = !c.Approved
+		changed = rewritten || was != c.Approved || c.NoteID == ""
+		c.Body = text
+		return nil
+	}); err != nil {
+		return err
+	}
+	if changed {
+		s.showComment(ctx, id)
+	}
+	write(a.Stdout, "Saved %s\n", id)
+	if pending {
+		write(a.Stdout, "It is pending until the person approves it.\n")
+	}
+	return nil
+}
+
+// commentFor finds the comment a person pointed at in the viewer. A note
+// they wrote there is adopted first; a concern becomes a draft that starts
+// from the concern's text, for them to put in their own words; created says
+// the comment is that new draft.
+func (a *App) commentFor(ctx context.Context, s *session, id string) (c review.Comment, created bool, err error) {
+	adopted := a.sync(ctx, s)
+	if commentID, ok := adopted[id]; ok {
+		id = commentID
+	}
+	r, err := s.store.Load()
+	if err != nil {
+		return review.Comment{}, false, err
+	}
+	if c, err := r.Comment(id); err == nil {
+		return *c, false, nil
+	}
+	for _, concern := range r.Concerns {
+		if concern.NoteID != id && concern.ID != id {
+			continue
+		}
+		files, err := s.files()
+		if err != nil {
+			return review.Comment{}, false, err
+		}
+		var added review.Comment
+		_, err = s.store.Update(func(r *review.Review) (err error) {
+			added, err = r.AddComment(review.Comment{
+				Path: concern.Path, Line: concern.Line, Side: concern.Side, Body: concern.Note, Author: "user",
+			}, files)
+			return err
+		})
+		return added, err == nil, err
+	}
+	return review.Comment{}, false, fmt.Errorf("no comment or concern matches %s", id)
+}
+
+func anchorHelp(files []diff.File, c review.Comment) string {
+	file, _ := diff.Find(files, c.Path)
+	return fmt.Sprintf("%s\n> %s", where(c.Path, c.Side, c.Line), strings.TrimSpace(file.Excerpt(c.Side, c.Line)))
+}
+
+const draftMarker = "<!-- prguide: everything from this line down is ignored."
+
+// editText opens text in the person's editor in a Rex pane beside the viewer
+// and returns what they saved, once they close it.
+func (a *App) editText(ctx context.Context, s *session, name, text, help string) (string, error) {
+	if err := os.MkdirAll(s.folder.Drafts(), 0o755); err != nil {
+		return "", fmt.Errorf("creating %s: %w", s.folder.Drafts(), err)
+	}
+	path := filepath.Join(s.folder.Drafts(), name+".md")
+	content := fmt.Sprintf("%s\n\n%s\n%s\nSave and close to update the review. Leave the text empty to drop it.\n-->\n",
+		text, draftMarker, help)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return "", fmt.Errorf("writing the draft: %w", err)
+	}
+	// A floating guide may be out of sight, so the editor never splits it.
+	anchor := a.Getenv("REX_BLOCK")
+	if opened := loadPanes(s.folder); opened.Viewer != "" && s.viewer.Running(ctx) {
+		anchor = opened.Viewer
+		if opened.Guide != "" && opened.GuideLayer == "" && s.cfg.Layout.EditorBeside == "guide" {
+			anchor = opened.Guide
+		}
+	}
+	editor := s.cfg.EditorCommand(a.Getenv)
+	// The editor leaves a file behind when it exits cleanly. Rex's own report
+	// of the exit cannot be told from a pane that closed before the wait began.
+	done := path + ".done"
+	_ = os.Remove(done)
+	pane := rex.Pane{
+		Label: "Edit " + name, Dir: s.folder.Worktree(),
+		Command: []string{"sh", "-c", editor + ` "$1" && : > "$2"`, "sh", path, done},
+	}
+	split := rex.Split{Anchor: anchor, Direction: s.cfg.Layout.Editor, Ratio: s.cfg.Layout.EditorRatio, Focus: true}
+	if split.Direction == "float" {
+		block, err := a.runFloating(ctx, pane, split, s.cfg.Layout.FloatBounds())
+		if err != nil {
+			return "", err
+		}
+		if _, err := os.Stat(done); err != nil {
+			// Rex keeps a pane whose program failed, and nobody wants it.
+			_ = rex.Close(ctx, a.Run, block)
+			return "", errors.New("the editor did not exit cleanly, so nothing was saved")
+		}
+	} else if err := rex.RunSplit(ctx, a.Run, pane, split); err != nil {
+		return "", err
+	}
+	_ = os.Remove(done)
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("reading the draft: %w", err)
+	}
+	edited, _, _ := strings.Cut(string(saved), draftMarker)
+	return strings.TrimSpace(edited), nil
+}
+
+// runFloating runs a pane in a layer over the viewer and returns once its
+// program has exited, with the pane it ran in. Rex can only float a pane that
+// exists, so it opens as a split first.
+func (a *App) runFloating(ctx context.Context, pane rex.Pane, split rex.Split, bounds [4]float64) (block string, err error) {
+	split.Direction = "below"
+	if block, err = rex.OpenSplit(ctx, a.Run, pane, split); err != nil {
+		return "", err
+	}
+	// A pane that could not float still works as the split it opened in.
+	if layer, err := rex.Float(ctx, a.Run, block, bounds); err == nil {
+		_ = rex.ShowLayer(ctx, a.Run, block, layer, true)
+	}
+	rex.Wait(ctx, a.Run, block)
+	return block, nil
+}
+
+func (a *App) noteCommand() *cobra.Command {
+	cmd := &cobra.Command{Use: "note", Short: "Calls the viewer makes", Hidden: true}
+	cmd.AddCommand(&cobra.Command{
+		Use:   "forget <viewer-note-id>",
+		Short: "Drop the comment or concern whose note the person deleted in the viewer",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			s, err := a.open(ctx)
+			if err != nil {
+				return err
+			}
+			// A viewer that is closing reports every note as removed. Only a
+			// note missing from a viewer that is still up was deleted.
+			if !s.viewer.Running(ctx) {
+				return nil
+			}
+			live, err := s.viewer.Notes(ctx, "agent")
+			if err != nil {
+				return nil
+			}
+			for _, n := range live {
+				if n.ID == args[0] {
+					return nil
+				}
+			}
+			_, err = s.store.Update(func(r *review.Review) error {
+				if c, err := r.Comment(args[0]); err == nil && c.NoteID == args[0] {
+					_, _ = r.RemoveComment(c.ID)
+				}
+				for _, c := range r.Concerns {
+					if c.NoteID == args[0] {
+						_, _ = r.RemoveConcern(c.ID)
+					}
+				}
+				return nil
+			})
+			return err
+		},
+	})
+	return cmd
+}
+
+func (a *App) syncCommand() *cobra.Command {
+	var quiet bool
+	var wait time.Duration
+	cmd := &cobra.Command{
+		Use:   "sync",
+		Short: "Bring the review and the viewer back in step",
+		Long: `Bring the review and the viewer back in step.
+
+Notes you wrote in the viewer become comments to post, and comments and
+concerns the viewer has lost, as after reopening it, are shown again.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			for deadline := time.Now().Add(wait); !s.viewer.Running(cmd.Context()) && time.Now().Before(deadline); {
+				time.Sleep(500 * time.Millisecond)
+			}
+			if !s.viewer.Running(cmd.Context()) {
+				if !quiet {
+					write(a.Stdout, "The viewer is not open.\n")
+				}
+				return nil
+			}
+			adopted := a.sync(cmd.Context(), s)
+			if !quiet {
+				write(a.Stdout, "In step. Adopted %d of your notes.\n", len(adopted))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&quiet, "quiet", false, "print nothing")
+	cmd.Flags().DurationVar(&wait, "wait", 0, "how long to wait for a viewer that is still starting")
+	return cmd
+}
+
+// sync adopts the notes the person wrote in the viewer as comments, shows
+// again whatever the viewer no longer has, and returns the comment each
+// adopted note became.
+func (a *App) sync(ctx context.Context, s *session) map[string]string {
+	adopted := map[string]string{}
+	defer s.lockNotes()()
+	if !s.viewer.Running(ctx) {
+		return adopted
+	}
+	files, err := s.files()
+	if err != nil {
+		return adopted
+	}
+	written, _ := s.viewer.Notes(ctx, "user")
+	for _, n := range written {
+		var added review.Comment
+		_, err := s.store.Update(func(r *review.Review) (err error) {
+			for _, c := range r.Comments {
+				if c.Origin == n.ID {
+					added = c
+					return nil
+				}
+			}
+			added, err = r.AddComment(review.Comment{
+				Path: n.Path, Line: n.Line, StartLine: n.StartLine, Side: n.Side, Body: n.Body, Author: "user", Origin: n.ID,
+			}, files)
+			return err
+		})
+		if err != nil {
+			write(a.Stderr, "could not adopt your note on %s: %v\n", where(n.Path, n.Side, n.Line), err)
+			continue
+		}
+		adopted[n.ID] = added.ID
+		if added.NoteID == "" {
+			s.showComment(ctx, added.ID)
+		}
+		_ = s.viewer.RemoveNote(ctx, n.ID)
+	}
+
+	live, err := s.viewer.Notes(ctx, "agent")
+	if err != nil {
+		return adopted
+	}
+	shown := map[string]bool{}
+	for _, n := range live {
+		shown[n.ID] = true
+	}
+	r, err := s.store.Load()
+	if err != nil {
+		return adopted
+	}
+	saved := map[string]bool{}
+	var hidden []string
+	for _, c := range r.Concerns {
+		switch {
+		case !r.ShowsConcern(c):
+			hidden = append(hidden, c.NoteID)
+		case shown[c.NoteID]:
+			saved[c.NoteID] = true
+		default:
+			s.showConcern(ctx, c)
+		}
+	}
+	for _, c := range r.Comments {
+		switch {
+		case !r.ShowsComment(c):
+			hidden = append(hidden, c.NoteID)
+		case shown[c.NoteID]:
+			saved[c.NoteID] = true
+		default:
+			s.showComment(ctx, c.ID)
+		}
+	}
+	s.hide(ctx, hidden)
+	for _, n := range live {
+		if !saved[n.ID] && (strings.Contains(n.Label, concernMark) || strings.Contains(n.Label, commentMark)) {
+			_ = s.viewer.RemoveNote(ctx, n.ID)
+		}
+	}
+	return adopted
+}

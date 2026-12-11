@@ -1,0 +1,519 @@
+// Package review holds one guided review: the pull request, the plan that
+// groups its changes into steps, the drafted comments and the summary.
+package review
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/jordanbyron/prguide/internal/diff"
+)
+
+// Phase is where a review stands.
+type Phase string
+
+// The phases, in the order a review moves through them.
+const (
+	Planning    Phase = "planning"
+	Walkthrough Phase = "walkthrough"
+	WrapUp      Phase = "wrapup"
+	Submitted   Phase = "submitted"
+)
+
+// Review is everything saved about one guided review.
+type Review struct {
+	PR       PullRequest `json:"pr"`
+	Phase    Phase       `json:"phase"`
+	Overview string      `json:"overview"`
+	Steps    []Step      `json:"steps"`
+	Current  int         `json:"current"`
+	// Nits says the current step's minor concerns are unfolded.
+	Nits     bool      `json:"nits,omitempty"`
+	Concerns []Concern `json:"concerns"`
+	Comments []Comment `json:"comments"`
+	Reviewer Reviewer  `json:"reviewer"`
+	// Lenses are what the person asked the review to look for, and Depth how
+	// hard: quick, standard or deep. Both are chosen before the review begins.
+	Lenses    []string `json:"lenses,omitempty"`
+	Depth     string   `json:"depth,omitempty"`
+	Summary   string   `json:"summary"`
+	Event     string   `json:"event,omitempty"`
+	ReviewURL string   `json:"reviewUrl,omitempty"`
+	LastID    int      `json:"lastId"`
+}
+
+// PullRequest identifies the pull request and the two commits its diff spans.
+type PullRequest struct {
+	Repo    string `json:"repo"`
+	Number  int    `json:"number"`
+	Title   string `json:"title"`
+	Author  string `json:"author"`
+	URL     string `json:"url"`
+	Body    string `json:"body"`
+	BaseRef string `json:"baseRef"`
+	HeadRef string `json:"headRef"`
+	BaseSHA string `json:"baseSha"`
+	HeadSHA string `json:"headSha"`
+	// MergeCommit is set once the pull request is merged.
+	MergeCommit string `json:"mergeCommit,omitempty"`
+	Standing
+}
+
+// Standing is where a pull request stands on GitHub as last read: what CI
+// says about the head commit and who has approved it. It changes while a
+// review is under way, so prguide reads it again before showing or posting.
+type Standing struct {
+	Checks []Check `json:"checks,omitempty"`
+	// ApprovedBy are the people whose latest review approves the pull request.
+	ApprovedBy []string `json:"approvedBy,omitempty"`
+	// Mergeable says GitHub would merge it as it stands, its required reviews
+	// and checks included.
+	Mergeable bool `json:"mergeable,omitempty"`
+}
+
+// ReadyToMerge says the pull request needs no more review: someone has
+// approved it and GitHub would merge it now.
+func (s Standing) ReadyToMerge() bool { return len(s.ApprovedBy) > 0 && s.Mergeable }
+
+// Approval says in a sentence who has approved the pull request and whether
+// it can merge, or "" when no one has approved it.
+func (s Standing) Approval() string {
+	if len(s.ApprovedBy) == 0 {
+		return ""
+	}
+	who := strings.Join(s.ApprovedBy, ", ")
+	if s.Mergeable {
+		return fmt.Sprintf("Already approved by %s and ready to merge.", who)
+	}
+	return fmt.Sprintf("Already approved by %s.", who)
+}
+
+// Check is one CI check or commit status on the pull request's head commit.
+// State is pass, fail, pending or skipped.
+type Check struct {
+	Name  string `json:"name"`
+	State string `json:"state"`
+}
+
+// Step is one bundle of changes the reviewer looks at together.
+type Step struct {
+	Title       string   `json:"title"`
+	Description string   `json:"description"`
+	Changes     []Change `json:"changes"`
+	// Leftover marks the step SetPlan adds for what the plan put in no step.
+	Leftover bool `json:"leftover,omitempty"`
+}
+
+// Change is a file in a step. No hunks means the whole file.
+type Change struct {
+	Path  string    `json:"path"`
+	Hunks []HunkRef `json:"hunks,omitempty"`
+}
+
+// HunkRef names a hunk by its 1-based number and carries its line ranges, so a
+// viewer that splits the diff differently can still find it.
+type HunkRef struct {
+	Number int    `json:"number"`
+	Old    [2]int `json:"old"`
+	New    [2]int `json:"new"`
+}
+
+// Concern is something the person reviewing should look hard at. It is never
+// posted; a comment drafted from it is.
+type Concern struct {
+	ID   string    `json:"id"`
+	Path string    `json:"path"`
+	Line int       `json:"line"`
+	Side diff.Side `json:"side"`
+	Note string    `json:"note"`
+	// Kind is bug, design or question; empty means bug.
+	Kind     string `json:"kind,omitempty"`
+	Severity string `json:"severity,omitempty"`
+	Source   string `json:"source,omitempty"`
+	Step     int    `json:"step,omitempty"`
+	NoteID   string `json:"noteId,omitempty"`
+}
+
+// Reviewer is the separate agent that reads the code for concerns, when the
+// review has one. Done is set once it has filed everything it found.
+type Reviewer struct {
+	Harness string `json:"harness,omitempty"`
+	Done    bool   `json:"done"`
+}
+
+// Comment is a review comment waiting to be posted.
+type Comment struct {
+	ID        string    `json:"id"`
+	Path      string    `json:"path"`
+	Line      int       `json:"line"`
+	StartLine int       `json:"startLine,omitempty"`
+	Side      diff.Side `json:"side"`
+	Body      string    `json:"body"`
+	Author    string    `json:"author"`
+	// Approved says the person has accepted this text. Only approved comments
+	// are posted; the rest stay behind as drafts.
+	Approved bool   `json:"approved,omitempty"`
+	Step     int    `json:"step,omitempty"`
+	NoteID   string `json:"noteId,omitempty"`
+	// Origin is the viewer note this comment was adopted from, when the person
+	// wrote it in the viewer. It outlives NoteID so a note is adopted once.
+	Origin string `json:"origin,omitempty"`
+}
+
+// Plan is what the agent submits to group the diff into steps.
+type Plan struct {
+	Overview string     `json:"overview"`
+	Steps    []PlanStep `json:"steps"`
+}
+
+// PlanStep is a step as the agent writes it, hunks by number.
+type PlanStep struct {
+	Title       string       `json:"title"`
+	Description string       `json:"description"`
+	Changes     []PlanChange `json:"changes"`
+}
+
+// PlanChange is a file in a planned step; no hunks means the whole file.
+type PlanChange struct {
+	Path  string `json:"path"`
+	Hunks []int  `json:"hunks"`
+}
+
+// SetPlan replaces the review's steps with plan. It refuses a plan that names
+// something the diff does not have. Whatever the plan puts in no step goes in
+// a last step of its own, so every change in the pull request is shown.
+func (r *Review) SetPlan(plan Plan, files []diff.File) error {
+	if r.Phase == Submitted {
+		return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
+	}
+	if strings.TrimSpace(plan.Overview) == "" {
+		return fmt.Errorf("the plan has no overview")
+	}
+	if len(plan.Steps) == 0 {
+		return fmt.Errorf("the plan has no steps")
+	}
+	covered := map[string]map[int]bool{}
+	steps := make([]Step, 0, len(plan.Steps))
+	var problems []string
+	for i, ps := range plan.Steps {
+		name := fmt.Sprintf("step %d", i+1)
+		if strings.TrimSpace(ps.Title) == "" {
+			problems = append(problems, name+" has no title")
+		}
+		if len(ps.Changes) == 0 {
+			problems = append(problems, name+" has no changes")
+		}
+		step := Step{Title: ps.Title, Description: ps.Description}
+		for _, pc := range ps.Changes {
+			file, ok := diff.Find(files, pc.Path)
+			if !ok {
+				problems = append(problems, fmt.Sprintf("%s: %s is not in the diff", name, pc.Path))
+				continue
+			}
+			change, err := resolveChange(file, pc, covered)
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("%s: %v", name, err))
+				continue
+			}
+			step.Changes = append(step.Changes, change)
+		}
+		steps = append(steps, step)
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("the plan was not saved:\n  - %s", strings.Join(problems, "\n  - "))
+	}
+	if rest := uncovered(files, covered); len(rest) > 0 {
+		steps = append(steps, Step{
+			Title:       "Everything else",
+			Description: "The changes the plan put in no step. They are here so the walkthrough shows the whole diff.",
+			Changes:     rest,
+			Leftover:    true,
+		})
+	}
+	r.Overview = plan.Overview
+	r.Steps = steps
+	r.Current = 0
+	r.Nits = false
+	r.Phase = Walkthrough
+	for i, c := range r.Concerns {
+		r.Concerns[i].Step = r.stepAt(files, c.Path, c.Side, c.Line)
+	}
+	for i, c := range r.Comments {
+		r.Comments[i].Step = r.stepAt(files, c.Path, c.Side, c.Line)
+	}
+	return nil
+}
+
+func resolveChange(file diff.File, pc PlanChange, covered map[string]map[int]bool) (Change, error) {
+	if covered[file.Path] == nil {
+		covered[file.Path] = map[int]bool{}
+	}
+	change := Change{Path: file.Path}
+	if len(pc.Hunks) == 0 {
+		for n := range file.Hunks {
+			covered[file.Path][n+1] = true
+		}
+		covered[file.Path][0] = true
+		return change, nil
+	}
+	for _, n := range pc.Hunks {
+		if n < 1 || n > len(file.Hunks) {
+			return Change{}, fmt.Errorf("%s has no hunk %d (it has %d)", file.Path, n, len(file.Hunks))
+		}
+		h := file.Hunks[n-1]
+		change.Hunks = append(change.Hunks, HunkRef{Number: n, Old: h.Old, New: h.New})
+		covered[file.Path][n] = true
+	}
+	return change, nil
+}
+
+// uncovered returns the files and hunks that no step claimed.
+func uncovered(files []diff.File, covered map[string]map[int]bool) []Change {
+	var rest []Change
+	for _, f := range files {
+		seen := covered[f.Path]
+		if len(f.Hunks) == 0 {
+			if seen == nil {
+				rest = append(rest, Change{Path: f.Path})
+			}
+			continue
+		}
+		change := Change{Path: f.Path}
+		for n, h := range f.Hunks {
+			if !seen[n+1] {
+				change.Hunks = append(change.Hunks, HunkRef{Number: n + 1, Old: h.Old, New: h.New})
+			}
+		}
+		switch len(change.Hunks) {
+		case 0:
+		case len(f.Hunks):
+			rest = append(rest, Change{Path: f.Path})
+		default:
+			rest = append(rest, change)
+		}
+	}
+	return rest
+}
+
+func checkAnchor(files []diff.File, path string, side diff.Side, line int) error {
+	file, ok := diff.Find(files, path)
+	if !ok {
+		return fmt.Errorf("%s is not in the diff", path)
+	}
+	if file.HunkAt(side, line) == 0 {
+		return fmt.Errorf("%s:%d is not a line the diff shows on the %s side", path, line, sideName(side))
+	}
+	return nil
+}
+
+// CheckRange reports why GitHub would refuse a comment on these lines. A
+// start line of 0 means the comment sits on one line. GitHub takes a range
+// only when both ends are in the same hunk.
+func CheckRange(files []diff.File, path string, side diff.Side, startLine, line int) error {
+	if err := checkAnchor(files, path, side, line); err != nil {
+		return err
+	}
+	if startLine == 0 {
+		return nil
+	}
+	if startLine >= line {
+		return fmt.Errorf("start line %d is not before line %d", startLine, line)
+	}
+	if err := checkAnchor(files, path, side, startLine); err != nil {
+		return err
+	}
+	file, _ := diff.Find(files, path)
+	if file.HunkAt(side, startLine) != file.HunkAt(side, line) {
+		return fmt.Errorf("%s:%d-%d spans two hunks; a comment has to sit inside one", path, startLine, line)
+	}
+	return nil
+}
+
+func sideName(side diff.Side) string {
+	if side == diff.Old {
+		return "old"
+	}
+	return "new"
+}
+
+// AddComment drafts a comment on a line the diff shows and files it under the
+// step that covers that line. One the person wrote is approved as written.
+func (r *Review) AddComment(c Comment, files []diff.File) (Comment, error) {
+	if strings.TrimSpace(c.Body) == "" {
+		return Comment{}, fmt.Errorf("the comment has no body")
+	}
+	if c.Side == "" {
+		c.Side = diff.New
+	}
+	if err := CheckRange(files, c.Path, c.Side, c.StartLine, c.Line); err != nil {
+		return Comment{}, err
+	}
+	r.LastID++
+	c.ID = fmt.Sprintf("c%d", r.LastID)
+	c.Step = r.stepAt(files, c.Path, c.Side, c.Line)
+	c.Approved = c.Author == "user"
+	r.Comments = append(r.Comments, c)
+	return c, nil
+}
+
+// Approved returns the comments the person has accepted, which are the ones
+// a submission posts.
+func (r *Review) Approved() []Comment {
+	var approved []Comment
+	for _, c := range r.Comments {
+		if c.Approved {
+			approved = append(approved, c)
+		}
+	}
+	return approved
+}
+
+// Concern returns the concern with id.
+func (r *Review) Concern(id string) (Concern, error) {
+	for _, c := range r.Concerns {
+		if c.ID == id {
+			return c, nil
+		}
+	}
+	return Concern{}, fmt.Errorf("no concern %s", id)
+}
+
+// Depths are how hard a review can be asked to look, lightest first.
+var Depths = []string{"quick", "standard", "deep"}
+
+// ConcernKinds are what a concern can be about. A bug is something that could
+// go wrong, design is how the change is shaped or named, and a question is
+// something only the author can answer. The empty kind is a bug.
+var ConcernKinds = []string{"", "bug", "design", "question"}
+
+// AddConcern records a concern on a line the diff shows.
+func (r *Review) AddConcern(c Concern, files []diff.File) (Concern, error) {
+	if strings.TrimSpace(c.Note) == "" {
+		return Concern{}, fmt.Errorf("the concern has no note")
+	}
+	if c.Side == "" {
+		c.Side = diff.New
+	}
+	if !slices.Contains(ConcernKinds, c.Kind) {
+		return Concern{}, fmt.Errorf("%q is not a kind of concern: use %s", c.Kind, strings.Join(ConcernKinds[1:], ", "))
+	}
+	if c.Kind == "bug" {
+		c.Kind = ""
+	}
+	if err := checkAnchor(files, c.Path, c.Side, c.Line); err != nil {
+		return Concern{}, err
+	}
+	r.LastID++
+	c.ID = fmt.Sprintf("k%d", r.LastID)
+	c.Step = r.stepAt(files, c.Path, c.Side, c.Line)
+	r.Concerns = append(r.Concerns, c)
+	return c, nil
+}
+
+// RemoveConcern drops the concern with id and returns it.
+func (r *Review) RemoveConcern(id string) (Concern, error) {
+	for i, c := range r.Concerns {
+		if c.ID == id {
+			r.Concerns = slices.Delete(r.Concerns, i, i+1)
+			return c, nil
+		}
+	}
+	return Concern{}, fmt.Errorf("no concern %s", id)
+}
+
+func (r *Review) stepAt(files []diff.File, path string, side diff.Side, line int) int {
+	file, _ := diff.Find(files, path)
+	hunk := file.HunkAt(side, line)
+	for i, s := range r.Steps {
+		for _, ch := range s.Changes {
+			if ch.Path != path {
+				continue
+			}
+			if len(ch.Hunks) == 0 || slices.ContainsFunc(ch.Hunks, func(h HunkRef) bool { return h.Number == hunk }) {
+				return i + 1
+			}
+		}
+	}
+	return 0
+}
+
+// Comment returns the comment with id, or with that viewer note id.
+func (r *Review) Comment(id string) (*Comment, error) {
+	for i := range r.Comments {
+		if r.Comments[i].ID == id || (id != "" && r.Comments[i].NoteID == id) {
+			return &r.Comments[i], nil
+		}
+	}
+	return nil, fmt.Errorf("no comment %s", id)
+}
+
+// RemoveComment drops the comment with id and returns it.
+func (r *Review) RemoveComment(id string) (Comment, error) {
+	c, err := r.Comment(id)
+	if err != nil {
+		return Comment{}, err
+	}
+	removed := *c
+	r.Comments = slices.DeleteFunc(r.Comments, func(o Comment) bool { return o.ID == removed.ID })
+	return removed, nil
+}
+
+// ShowsConcern reports whether a concern belongs on screen now. A concern
+// shows only during its own step, so the person meets a few at a time and
+// the overview stays clear.
+// A nit stays folded away until the person asks for the step's nits.
+func (r *Review) ShowsConcern(c Concern) bool {
+	return r.Phase == Walkthrough && r.Current > 0 && c.Step == r.Current && (r.Nits || !c.Nit())
+}
+
+// Nit reports whether the concern is minor enough to fold away.
+func (c Concern) Nit() bool {
+	return c.Severity == "low" || c.Severity == "nit"
+}
+
+// ShowsComment is ShowsConcern for a comment. Every comment also shows at the
+// wrap-up, where the person checks what goes out, and one the person wrote
+// themselves never leaves the screen under them.
+func (r *Review) ShowsComment(c Comment) bool {
+	switch {
+	case r.Phase == WrapUp || r.Phase == Submitted, c.Author == "user":
+		return true
+	default:
+		return r.Phase == Walkthrough && r.Current > 0 && c.Step == r.Current
+	}
+}
+
+// Go moves to a step: "overview", "next", "prev" or a step number.
+func (r *Review) Go(target string) error {
+	if len(r.Steps) == 0 {
+		return fmt.Errorf("the review has no plan yet")
+	}
+	next := r.Current
+	switch target {
+	case "overview":
+		next = 0
+	case "next":
+		next++
+	case "prev":
+		next--
+	default:
+		number, err := strconv.Atoi(target)
+		if err != nil || number < 0 {
+			return fmt.Errorf("%q is not overview, next, prev or a step number", target)
+		}
+		next = number
+	}
+	if next < 0 {
+		return fmt.Errorf("already at the overview")
+	}
+	if next > len(r.Steps) {
+		return fmt.Errorf("step %d is the last step; wrap up from here", len(r.Steps))
+	}
+	r.Current, r.Nits = next, false
+	if r.Phase == WrapUp {
+		r.Phase = Walkthrough
+	}
+	return nil
+}

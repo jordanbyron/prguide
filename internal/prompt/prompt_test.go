@@ -1,0 +1,87 @@
+package prompt_test
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/jordanbyron/prguide/internal/prompt"
+)
+
+type data struct {
+	PR struct {
+		Number        int
+		Title, Author string
+	}
+	Reviewer string
+	Diff     string
+	Lenses   []string
+	Depth    string
+	Looking  string
+}
+
+func TestAPersonCanAddALens(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "lens-rails.md"), []byte("### Rails\n\nLook for N+1 queries."), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "plan.md"), []byte("not a lens"), 0o644))
+	lib := prompt.Library{Dirs: []string{dir}}
+
+	require.Equal(t, []string{"bugs", "design", "questions", "rails"}, lib.Lenses())
+	text, err := lib.Render(prompt.Lens("rails"), data{})
+	require.NoError(t, err)
+	require.Contains(t, text, "N+1")
+}
+
+func TestEveryDefaultRenders(t *testing.T) {
+	for _, name := range prompt.Names() {
+		t.Run(name, func(t *testing.T) {
+			_, err := prompt.Library{}.Render(name, data{})
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestTheGuideIsToldAboutASeparateReviewer(t *testing.T) {
+	alone, err := prompt.Library{}.Render("guide", data{})
+	require.NoError(t, err)
+	require.Contains(t, alone, "file each one as a concern")
+
+	paired, err := prompt.Library{}.Render("guide", data{Reviewer: "codex"})
+	require.NoError(t, err)
+	require.Contains(t, paired, "codex is reviewing the code in another pane")
+}
+
+func TestTheFirstFolderWithAPromptWins(t *testing.T) {
+	repo, user := t.TempDir(), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(user, "wrapup.md"), []byte("user says #{{.PR.Number}}"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(user, "plan.md"), []byte("user plan"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "plan.md"), []byte("repo plan"), 0o644))
+	lib := prompt.Library{Dirs: []string{repo, user}}
+
+	d := data{}
+	d.PR.Number = 12
+	text, err := lib.Render("wrapup", d)
+	require.NoError(t, err)
+	require.Equal(t, "user says #12", text)
+
+	text, err = lib.Render("plan", d)
+	require.NoError(t, err)
+	require.Equal(t, "repo plan", text)
+
+	_, path, err := lib.Source("comments")
+	require.NoError(t, err)
+	require.Empty(t, path)
+}
+
+func TestABrokenOverrideNamesItsFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "plan.md")
+	require.NoError(t, os.WriteFile(path, []byte("{{.Nope}}"), 0o644))
+	_, err := prompt.Library{Dirs: []string{dir}}.Render("plan", data{})
+	require.ErrorContains(t, err, path)
+
+	_, err = prompt.Library{}.Render("missing", data{})
+	require.ErrorContains(t, err, `no prompt named "missing"`)
+}

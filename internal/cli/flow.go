@@ -1,0 +1,246 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/jordanbyron/prguide/internal/diff"
+	"github.com/jordanbyron/prguide/internal/review"
+)
+
+func (a *App) contextCommand() *cobra.Command {
+	var role string
+	cmd := &cobra.Command{
+		Use:   "context",
+		Short: "Print the pull request, its changed files and what to do first",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			r, err := s.store.Load()
+			if err != nil {
+				return err
+			}
+			files, err := s.files()
+			if err != nil {
+				return err
+			}
+			printPullRequest(a.Stdout, r, files, s.folder.Diff())
+			if role == "reviewer" {
+				if err := s.say(a.Stdout, r, "concerns"); err != nil {
+					return err
+				}
+				write(a.Stdout, "\nWhen you have filed every concern, run `prguide concern done`.\n")
+				return nil
+			}
+			if len(r.Steps) > 0 {
+				write(a.Stdout, "\nThis review is already under way: %d steps, %d concerns, %d comments, phase %s.\n"+
+					"See it with `prguide status` and carry on from where it stands.\n",
+					len(r.Steps), len(r.Concerns), len(r.Comments), r.Phase)
+				return nil
+			}
+			return s.say(a.Stdout, r, "plan")
+		},
+	}
+	cmd.Flags().StringVar(&role, "role", "guide", "who is asking: guide or reviewer")
+	return cmd
+}
+
+func printPullRequest(w io.Writer, r *review.Review, files []diff.File, diffPath string) {
+	pr := r.PR
+	write(w, "# #%d %s\n\n%s by %s\n%s into %s, %.8s..%.8s\n", pr.Number, pr.Title, pr.URL, pr.Author,
+		pr.HeadRef, pr.BaseRef, pr.BaseSHA, pr.HeadSHA)
+	write(w, "Checks: %s\n", checksLine(pr.Checks))
+	if approval := pr.Approval(); approval != "" {
+		write(w, "%s\n", approval)
+	}
+	if body := strings.TrimSpace(pr.Body); body != "" {
+		write(w, "\n## Description\n\n%s\n", body)
+	}
+	write(w, "\n## Changed files\n\nThe full diff is at %s\n", diffPath)
+	for _, f := range files {
+		write(w, "\n%s (+%d -%d)\n", f.Path, f.Additions, f.Deletions)
+		if f.Binary {
+			write(w, "  binary\n")
+		}
+		for i, h := range f.Hunks {
+			write(w, "  hunk %d: new lines %d-%d  %s\n", i+1, h.New[0], h.New[1], h.Header)
+		}
+	}
+}
+
+func (a *App) planCommand() *cobra.Command {
+	cmd := &cobra.Command{Use: "plan", Short: "Save or show the walkthrough plan"}
+	cmd.AddCommand(&cobra.Command{
+		Use:   "set",
+		Short: "Save the plan read as JSON from standard input",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			files, err := s.files()
+			if err != nil {
+				return err
+			}
+			var plan review.Plan
+			decoder := json.NewDecoder(a.Stdin)
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&plan); err != nil {
+				return fmt.Errorf("the plan is not the JSON prguide expects: %w", err)
+			}
+			r, err := s.store.Update(func(r *review.Review) error { return r.SetPlan(plan, files) })
+			if err != nil {
+				return err
+			}
+			// A new plan starts at the overview, which shows no notes.
+			a.sync(cmd.Context(), s)
+			write(a.Stdout, "Saved the plan: %d steps. The viewer now shows the overview.\n", len(r.Steps))
+			if last := r.Steps[len(r.Steps)-1]; last.Leftover {
+				write(a.Stdout, "\nThe plan put these in no step, so they are in a last step, \"%s\":\n", last.Title)
+				for _, change := range last.Changes {
+					write(a.Stdout, "  - %s\n", changeLine(change))
+				}
+				write(a.Stdout, "Save the plan again if any of them belongs in a step of yours.\n")
+			}
+			if r.Reviewer.Harness == "" {
+				return s.say(a.Stdout, r, "concerns", "comments")
+			}
+			write(a.Stdout, "\n%s is reviewing the code in another pane. Wait for it to finish:\n\n    prguide concern list --wait\n",
+				r.Reviewer.Harness)
+			return nil
+		},
+	}, &cobra.Command{
+		Use:   "show",
+		Short: "Print the plan",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			r, err := s.store.Load()
+			if err != nil {
+				return err
+			}
+			write(a.Stdout, "%s\n", r.Overview)
+			for i := range r.Steps {
+				write(a.Stdout, "\n")
+				printStep(a.Stdout, r, i+1)
+			}
+			return nil
+		},
+	})
+	return cmd
+}
+
+func changeLine(ch review.Change) string {
+	if len(ch.Hunks) == 0 {
+		return ch.Path
+	}
+	numbers := make([]string, 0, len(ch.Hunks))
+	for _, h := range ch.Hunks {
+		numbers = append(numbers, fmt.Sprint(h.Number))
+	}
+	return ch.Path + " hunks " + strings.Join(numbers, ", ")
+}
+
+func printStep(w io.Writer, r *review.Review, number int) {
+	if number == 0 {
+		write(w, "Overview\n\n%s\n", r.Overview)
+		return
+	}
+	step := r.Steps[number-1]
+	write(w, "Step %d of %d: %s\n\n%s\n\n", number, len(r.Steps), step.Title, step.Description)
+	for _, ch := range step.Changes {
+		write(w, "  %s\n", changeLine(ch))
+	}
+	for _, c := range r.Concerns {
+		if c.Step == number {
+			write(w, "  %s\n", concernLine(c))
+		}
+	}
+	for _, c := range r.Comments {
+		if c.Step == number {
+			write(w, "  %s\n", commentLine(c))
+		}
+	}
+}
+
+func (a *App) nitsCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "nits [show|hide]",
+		Short: "Unfold or fold the current step's minor concerns",
+		Long: `Unfold or fold the current step's minor concerns.
+
+A concern filed with --severity low is a nit. Nits stay folded so each step
+opens on what matters; with no argument this switches between the two.`,
+		Args:      cobra.MaximumNArgs(1),
+		ValidArgs: []string{"show", "hide"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			r, err := s.store.Update(func(r *review.Review) error {
+				switch {
+				case len(args) == 0:
+					r.Nits = !r.Nits
+				case args[0] == "show" || args[0] == "hide":
+					r.Nits = args[0] == "show"
+				default:
+					return fmt.Errorf("%q is not show or hide", args[0])
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			a.sync(cmd.Context(), s)
+			if r.Nits {
+				write(a.Stdout, "Showing this step's nits.\n")
+			} else {
+				write(a.Stdout, "Nits are folded.\n")
+			}
+			return nil
+		},
+	}
+}
+
+func (a *App) stepCommand() *cobra.Command {
+	var quiet bool
+	show := &cobra.Command{
+		Use:   "show <overview|next|prev|number>",
+		Short: "Move the viewer to a step",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			r, err := s.store.Update(func(r *review.Review) error { return r.Go(args[0]) })
+			if err != nil {
+				return err
+			}
+			a.sync(cmd.Context(), s)
+			if a.fromViewer() {
+				a.nudge(cmd.Context(), s, r, "nudge-step")
+			}
+			if !quiet {
+				printStep(a.Stdout, r, r.Current)
+			}
+			return nil
+		},
+	}
+	show.Flags().BoolVar(&quiet, "quiet", false, "print nothing")
+	cmd := &cobra.Command{Use: "step", Short: "Move between the steps of the walkthrough"}
+	cmd.AddCommand(show)
+	return cmd
+}

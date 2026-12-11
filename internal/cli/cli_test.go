@@ -1,0 +1,679 @@
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/jordanbyron/prguide/internal/cli"
+	"github.com/jordanbyron/prguide/internal/diff"
+	"github.com/jordanbyron/prguide/internal/hunk"
+	"github.com/jordanbyron/prguide/internal/review"
+	"github.com/jordanbyron/prguide/internal/status"
+)
+
+const patch = `diff --git a/a.go b/a.go
+--- a/a.go
++++ b/a.go
+@@ -1,2 +1,3 @@
+ one
++two
+ three
+diff --git a/b.go b/b.go
+--- a/b.go
++++ b/b.go
+@@ -5,1 +5,2 @@
+ five
++six
+`
+
+// fakeViewer is a viewer that keeps its notes in memory.
+type fakeViewer struct {
+	closed bool
+	next   int
+	notes  map[string]hunk.Note
+	user   []hunk.Note
+}
+
+func (v *fakeViewer) Running(context.Context) bool { return !v.closed }
+
+func (v *fakeViewer) Selection(context.Context) (hunk.Selection, bool) {
+	return hunk.Selection{}, false
+}
+
+func (v *fakeViewer) PutNote(_ context.Context, n hunk.Note) (string, error) {
+	v.next++
+	n.ID = fmt.Sprintf("note-%d", v.next)
+	v.notes[n.ID] = n
+	return n.ID, nil
+}
+
+func (v *fakeViewer) RemoveNote(_ context.Context, id string) error {
+	delete(v.notes, id)
+	for i, n := range v.user {
+		if n.ID == id {
+			v.user = append(v.user[:i], v.user[i+1:]...)
+			break
+		}
+	}
+	return nil
+}
+
+func (v *fakeViewer) Notes(_ context.Context, kind string) ([]hunk.Note, error) {
+	if kind == "user" {
+		return append([]hunk.Note(nil), v.user...), nil
+	}
+	notes := make([]hunk.Note, 0, len(v.notes))
+	for _, n := range v.notes {
+		notes = append(notes, n)
+	}
+	return notes, nil
+}
+
+func (v *fakeViewer) bodies() []string {
+	var bodies []string
+	for _, n := range v.notes {
+		bodies = append(bodies, n.Body)
+	}
+	return bodies
+}
+
+// noPrograms fails the test if a command reaches for git, gh or rex, unless
+// offline is set, which makes every program fail as it would with no network,
+// or ran is set, which records each call and lets it succeed.
+type noPrograms struct {
+	t       *testing.T
+	offline bool
+	ran     *[]string
+}
+
+func (p noPrograms) Run(_ context.Context, _, name string, args ...string) ([]byte, error) {
+	if p.ran != nil {
+		*p.ran = append(*p.ran, strings.Join(append([]string{name}, args...), " "))
+		return nil, nil
+	}
+	if p.offline {
+		return nil, fmt.Errorf("%s is unreachable", name)
+	}
+	p.t.Fatalf("unexpected call to %s %v", name, args)
+	return nil, nil
+}
+
+func (p noPrograms) RunInput(_ context.Context, _ string, _ []byte, name string, args ...string) ([]byte, error) {
+	return p.Run(context.Background(), "", name, args...)
+}
+
+type harness struct {
+	t      *testing.T
+	dir    string
+	viewer *fakeViewer
+	env    map[string]string
+	tty    bool
+	// offline makes gh, git and rex fail where a call to them would fail the test.
+	offline bool
+	// ran, when set, collects the programs commands run instead of failing the test.
+	ran *[]string
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), ".prguide", "reviews", "7")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pr.diff"), []byte(patch), 0o644))
+	require.NoError(t, review.Store{Dir: dir}.Create(&review.Review{
+		PR:    review.PullRequest{Repo: "acme/widgets", Number: 7, Title: "Add two", Author: "sam", HeadSHA: "abc"},
+		Phase: review.Planning,
+	}))
+	return &harness{
+		t: t, dir: dir, viewer: &fakeViewer{notes: map[string]hunk.Note{}},
+		env: map[string]string{"PRGUIDE_REVIEW": dir, "XDG_CONFIG_HOME": t.TempDir()},
+	}
+}
+
+func (h *harness) run(stdin string, args ...string) (string, error) {
+	h.t.Helper()
+	var out bytes.Buffer
+	app := &cli.App{
+		Run: noPrograms{h.t, h.offline, h.ran}, Getenv: func(k string) string { return h.env[k] }, Dir: h.dir,
+		Stdin: strings.NewReader(stdin), Stdout: &out, Stderr: &out,
+		IsTerminal: func() bool { return h.tty },
+		NewViewer:  func(string) cli.Viewer { return h.viewer },
+	}
+	cmd := app.Command()
+	cmd.SetArgs(args)
+	err := cmd.ExecuteContext(context.Background())
+	return out.String(), err
+}
+
+func (h *harness) must(stdin string, args ...string) string {
+	h.t.Helper()
+	out, err := h.run(stdin, args...)
+	require.NoError(h.t, err, out)
+	return out
+}
+
+func (h *harness) review() *review.Review {
+	h.t.Helper()
+	r, err := review.Store{Dir: h.dir}.Load()
+	require.NoError(h.t, err)
+	return r
+}
+
+const plan = `{"overview":"Adds two and six.","steps":[
+	{"title":"Two","description":"d","changes":[{"path":"a.go"}]},
+	{"title":"Six","description":"d","changes":[{"path":"b.go"}]}]}`
+
+func TestTheGuidesPathThroughAReview(t *testing.T) {
+	h := newHarness(t)
+
+	require.Contains(t, h.must("", "context"), "## Plan the walkthrough")
+
+	out := h.must(`{"overview":"o","steps":[{"title":"Two","description":"d","changes":[{"path":"a.go"}]}]}`, "plan", "set")
+	require.Contains(t, out, "Saved the plan: 2 steps")
+	require.Contains(t, out, "\"Everything else\":\n  - b.go\n")
+
+	out = h.must(plan, "plan", "set")
+	require.NotContains(t, out, "Everything else")
+	require.Contains(t, out, "## Look for concerns")
+	require.Contains(t, out, "## Draft the review comments")
+
+	h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--severity", "high", "--note", "six is unchecked")
+	h.must("needs a test", "comment", "add", "--file", "b.go", "--line", "6")
+	require.Empty(t, h.viewer.bodies(), "the overview shows no notes")
+
+	_, err := h.run("x", "comment", "add", "--file", "b.go", "--line", "40")
+	require.ErrorContains(t, err, "b.go:40 is not a line the diff shows")
+
+	h.must("needs a test, please", "comment", "set", "c2")
+
+	require.Contains(t, h.must("", "step", "show", "next"), "Step 1 of 2: Two")
+	require.Empty(t, h.viewer.bodies(), "step 1 has no notes of its own")
+	require.Contains(t, h.must("", "step", "show", "2"), "c2 (agent, pending) b.go:6  needs a test, please")
+	require.ElementsMatch(t, []string{"six is unchecked", "needs a test, please"}, h.viewer.bodies())
+	h.must("", "step", "show", "1")
+	require.Empty(t, h.viewer.bodies())
+	require.Len(t, h.review().Comments, 1, "a hidden comment is kept")
+
+	require.Contains(t, h.must("", "wrapup"), "## Write the summary")
+	require.Equal(t, []string{"needs a test, please"}, h.viewer.bodies(), "the wrap-up shows what will be posted")
+	h.must("Mostly good.", "summary", "set")
+	r := h.review()
+	require.Equal(t, review.WrapUp, r.Phase)
+	require.Equal(t, "Mostly good.", r.Summary)
+}
+
+func TestTheGuideWaitsForASeparateReviewer(t *testing.T) {
+	h := newHarness(t)
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.Reviewer.Harness = "codex"
+		return nil
+	})
+	require.NoError(t, err)
+
+	out := h.must(plan, "plan", "set")
+	require.Contains(t, out, "prguide concern list --wait")
+	require.NotContains(t, out, "## Look for concerns")
+
+	require.Contains(t, h.must("", "context", "--role", "reviewer"), "## Look for concerns")
+	h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--note", "two is wrong")
+	require.Equal(t, "codex", h.review().Concerns[0].Source)
+	require.Contains(t, h.must("", "concern", "list"), "codex is still reviewing")
+
+	h.must("", "concern", "done")
+	out = h.must("", "concern", "list", "--wait")
+	require.Contains(t, out, "two is wrong")
+	require.Contains(t, out, "## Draft the review comments")
+}
+
+func TestSyncAdoptsNotesWrittenInTheViewer(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	h.viewer.user = []hunk.Note{{ID: "user:1", Path: "a.go", Side: diff.New, Line: 2, Body: "why two?"}}
+
+	require.Contains(t, h.must("", "sync"), "Adopted 1 of your notes")
+	h.must("", "sync")
+
+	r := h.review()
+	require.Len(t, r.Comments, 1)
+	require.Equal(t, "user", r.Comments[0].Author)
+	require.Equal(t, 1, r.Comments[0].Step)
+	require.Empty(t, h.viewer.user)
+	require.Equal(t, []string{"why two?"}, h.viewer.bodies())
+}
+
+func TestSyncShowsAgainWhatAReopenedViewerLost(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	h.must("needs a test", "comment", "add", "--file", "b.go", "--line", "6")
+	h.must("", "step", "show", "2")
+	h.viewer.notes = map[string]hunk.Note{"stray": {ID: "stray", Label: "c9 · comment to post", Body: "left behind"}}
+
+	h.must("", "sync")
+	require.Equal(t, []string{"needs a test"}, h.viewer.bodies())
+}
+
+func TestANoteDeletedInTheViewerDropsItsComment(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	h.must("needs a test", "comment", "add", "--file", "b.go", "--line", "6")
+	h.must("", "step", "show", "2")
+	noteID := h.review().Comments[0].NoteID
+
+	h.must("", "note", "forget", noteID)
+	require.Len(t, h.review().Comments, 1, "the note is still in the viewer")
+
+	h.viewer.closed = true
+	h.viewer.notes = map[string]hunk.Note{}
+	h.must("", "note", "forget", noteID)
+	require.Len(t, h.review().Comments, 1, "a closing viewer deleted nothing")
+
+	h.viewer.closed = false
+	h.must("", "note", "forget", noteID)
+	require.Empty(t, h.review().Comments)
+}
+
+func TestOnlyThePersonSubmits(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	h.must("Mostly good.", "summary", "set")
+
+	_, err := h.run("", "submit", "--event", "approve", "--yes")
+	require.ErrorContains(t, err, "submitting needs the person")
+
+	// A harness that hands its commands a terminal is still not a person,
+	// whatever else it sets.
+	h.tty, h.env["PRGUIDE_AGENT"], h.env["PRGUIDE_VIEWER"] = true, "1", "1"
+	_, err = h.run("y\n", "submit", "--event", "approve", "--yes")
+	require.ErrorContains(t, err, "submitting needs the person")
+	delete(h.env, "PRGUIDE_AGENT")
+
+	// The viewer says which comments its dialog showed.
+	_, err = h.run("", "submit", "--event", "approve", "--yes", "--only", "c9")
+	require.ErrorContains(t, err, "the approved comments changed")
+	delete(h.env, "PRGUIDE_VIEWER")
+
+	h.offline = true
+	_, err = h.run("n\n", "submit", "--event", "approve")
+	require.ErrorContains(t, err, "not submitted")
+	require.Equal(t, review.Walkthrough, h.review().Phase)
+
+	out := h.must("", "submit", "--event", "comment", "--dry-run")
+	require.Contains(t, out, `"event": "COMMENT"`)
+	require.Contains(t, out, `"commit_id": "abc"`)
+}
+
+func TestASubmittedReviewStaysSubmitted(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.Phase, r.ReviewURL = review.Submitted, "https://example.test/review/1"
+		return nil
+	})
+	require.NoError(t, err)
+
+	_, err = h.run("", "wrapup")
+	require.ErrorContains(t, err, "already submitted")
+	require.Equal(t, review.Submitted, h.review().Phase)
+}
+
+func TestWebOpensThePostedReviewOnceThereIsOne(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		submitted bool
+		want      string
+	}{
+		{"before posting", false, "gh pr view https://github.com/acme/widgets/pull/7 --web"},
+		{"after posting", true, "rex open https://github.com/acme/widgets/pull/7#pullrequestreview-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.must(plan, "plan", "set")
+			_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+				r.PR.URL = "https://github.com/acme/widgets/pull/7"
+				if tc.submitted {
+					r.Phase, r.ReviewURL = review.Submitted, r.PR.URL+"#pullrequestreview-1"
+				}
+				return nil
+			})
+			require.NoError(t, err)
+
+			h.ran = &[]string{}
+			h.must("", "web")
+			require.Equal(t, []string{tc.want}, *h.ran)
+		})
+	}
+}
+
+func TestACommentIsCheckedBeforeTheEditorOpens(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+
+	_, err := h.run("", "comment", "add", "--edit", "--file", "a.go", "--line", "9999")
+	require.ErrorContains(t, err, "a.go:9999 is not a line the diff shows")
+}
+
+func TestThePersonDecidesBeforeTheyPost(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	h.must("Mostly good.", "summary", "set")
+
+	_, err := h.run("", "submit", "--dry-run")
+	require.ErrorContains(t, err, "no decision yet")
+
+	_, err = h.run("", "decide", "maybe")
+	require.ErrorContains(t, err, "not approve, comment or request-changes")
+	h.must("", "decide", "request-changes")
+	require.Equal(t, "request-changes", h.review().Event)
+	require.Contains(t, h.must("", "submit", "--dry-run"), `"event": "REQUEST_CHANGES"`)
+}
+
+func TestAConcernSaysWhatKindItIs(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+
+	out := h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--kind", "design", "--severity", "low", "--note", "six belongs on the counter")
+	require.Contains(t, out, "[design, low] b.go:6")
+	require.Contains(t, h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--note", "six is unchecked"), "[bug] b.go:6")
+
+	_, err := h.run("", "concern", "add", "--file", "b.go", "--line", "6", "--kind", "style", "--note", "x")
+	require.ErrorContains(t, err, `"style" is not a kind of concern: use bug, design, question`)
+
+	h.must("", "step", "show", "2")
+	h.must("", "nits", "show")
+	var labels []string
+	for _, n := range h.viewer.notes {
+		labels = append(labels, n.Label)
+	}
+	require.ElementsMatch(t, []string{"k1 · design · concern · low", "k2 · concern"}, labels)
+}
+
+func TestTheChecksReachTheAgentAndThePerson(t *testing.T) {
+	h := newHarness(t)
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.PR.Checks = []review.Check{{Name: "test", State: "pass"}, {Name: "lint", State: "fail"}, {Name: "build", State: "pending"}}
+		return nil
+	})
+	require.NoError(t, err)
+
+	want := "1 failing (lint), 1 running (build), 1 passed"
+	require.Contains(t, h.must("", "context"), "Checks: "+want)
+	require.Contains(t, h.must("", "status"), "checks: "+want)
+}
+
+func TestTheReviewerLooksOnlyForWhatThePersonChose(t *testing.T) {
+	h := newHarness(t)
+	everything := h.must("", "context", "--role", "reviewer")
+	require.Contains(t, everything, "chose what it looks for: bugs, design, questions.")
+	require.Contains(t, everything, "### Design")
+
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.Lenses, r.Depth = []string{"bugs"}, "quick"
+		return nil
+	})
+	require.NoError(t, err)
+
+	out := h.must("", "context", "--role", "reviewer")
+	require.Contains(t, out, "chose what it looks for: bugs.")
+	require.Contains(t, out, "### Bugs")
+	require.NotContains(t, out, "### Design")
+	require.Contains(t, out, "asked for a quick review")
+	require.Contains(t, h.must("", "status"), "looking for: bugs, quick depth")
+}
+
+func TestASubmittedReviewCannotBePlannedAgain(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.Phase, r.ReviewURL = review.Submitted, "https://example.test/review/1"
+		return nil
+	})
+	require.NoError(t, err)
+
+	_, err = h.run(plan, "plan", "set")
+	require.ErrorContains(t, err, "already submitted")
+	require.Equal(t, review.Submitted, h.review().Phase)
+}
+
+func TestANewPlanTakesTheOldStepsNotesDown(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--severity", "low", "--note", "six could be a constant")
+	h.must("", "step", "show", "2")
+	h.must("", "nits", "show")
+	require.Len(t, h.viewer.bodies(), 1)
+
+	h.must(plan, "plan", "set")
+	require.Empty(t, h.viewer.bodies(), "the overview shows no notes")
+	require.False(t, h.review().Nits)
+}
+
+func TestABrokenLensIsReportedNotDropped(t *testing.T) {
+	h := newHarness(t)
+	prompts := filepath.Join(filepath.Dir(filepath.Dir(h.dir)), "prompts")
+	require.NoError(t, os.MkdirAll(prompts, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(prompts, "lens-rails.md"), []byte("Check {{.Nope}}."), 0o644))
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.Lenses = []string{"bugs", "rails", "gone"}
+		return nil
+	})
+	require.NoError(t, err)
+
+	_, err = h.run("", "context", "--role", "reviewer")
+	require.ErrorContains(t, err, "lens-rails.md")
+
+	require.NoError(t, os.WriteFile(filepath.Join(prompts, "lens-rails.md"), []byte("### Rails\n\nLook for N+1 queries."), 0o644))
+	out := h.must("", "context", "--role", "reviewer")
+	require.Contains(t, out, "N+1 queries")
+}
+
+func TestAnEmptyBodyIsNotARequestToRead(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	_, err := h.run("stale text on standard input", "comment", "add", "--file", "b.go", "--line", "6", "--body", "")
+	require.Error(t, err)
+	require.Empty(t, h.review().Comments)
+
+	h.tty = true
+	h.must("typed at the terminal", "comment", "add", "--file", "b.go", "--line", "6", "--body", "-")
+	require.Equal(t, "typed at the terminal", h.review().Comments[0].Body)
+}
+
+func TestOnlyApprovedCommentsArePosted(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	h.must("Mostly good.", "summary", "set")
+	h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--note", "six is unchecked")
+
+	require.Contains(t, h.must("drafted by the guide", "comment", "add", "--file", "a.go", "--line", "2"), "c2 (agent, pending)")
+	require.Contains(t, h.must("on the concern's line", "comment", "add", "--from", "k1"), "c3 (agent, pending) b.go:6")
+	require.Contains(t, h.must("mine", "comment", "add", "--file", "a.go", "--line", "2", "--author", "user"), "c4 (user, approved)")
+	_, err := h.run("x", "comment", "add")
+	require.ErrorContains(t, err, "say where the comment goes")
+
+	posted := func() string { return h.must("", "submit", "--event", "comment", "--dry-run") }
+	require.NotContains(t, posted(), "drafted by the guide")
+	require.Contains(t, posted(), "mine")
+
+	require.Contains(t, h.must("", "comment", "approve", "c2"), "1 changed. 2 approved to post, 1 pending.")
+	require.Contains(t, posted(), "drafted by the guide")
+	require.NotContains(t, posted(), "on the concern's line")
+
+	// New text from an agent is not what the person approved.
+	require.Contains(t, h.must("rewritten by the guide", "comment", "set", "c2"), "pending until the person approves")
+	require.False(t, h.review().Comments[0].Approved)
+	require.NotContains(t, posted(), "rewritten by the guide")
+
+	require.Contains(t, h.must("", "comment", "approve", "--all"), "2 changed. 3 approved to post, 0 pending.")
+	require.Contains(t, h.must("", "comment", "approve", "--undo", "--step", "2"), "1 changed. 2 approved to post, 1 pending.")
+	_, err = h.run("", "comment", "approve")
+	require.ErrorContains(t, err, "say which comments")
+	_, err = h.run("", "comment", "approve", "--step", "9")
+	require.ErrorContains(t, err, "there is no step 9")
+	require.Contains(t, h.must("", "comment", "approve", "--toggle", "c2", "c2"), "1 changed.")
+	_, err = h.run("x", "comment", "add", "--from", "k1", "--line", "2")
+	require.ErrorContains(t, err, "--from takes the concern's file")
+
+	// Saving the same text again changes nothing, and says nothing untrue.
+	require.NotContains(t, h.must("mine", "comment", "set", "c4"), "pending")
+	require.True(t, h.review().Comments[2].Approved)
+}
+
+// scripted answers git and gh the way start needs them to reach its first
+// question: a repository at root and pull request 9, approved and mergeable.
+type scripted struct {
+	root   string
+	remote string
+}
+
+func (s scripted) Run(_ context.Context, _, name string, args ...string) ([]byte, error) {
+	switch {
+	case name == "git" && args[0] == "rev-parse":
+		return []byte(filepath.Join(s.root, ".git")), nil
+	case name == "git" && args[0] == "remote" && s.remote != "":
+		return []byte(s.remote + "\n"), nil
+	case name == "gh" && args[0] == "pr":
+		return []byte(`{"number":9,"title":"Fix it","url":"https://github.com/acme/widgets/pull/9","headRefOid":"abc",
+			"author":{"login":"sam"},"latestReviews":[{"author":{"login":"ana"},"state":"APPROVED"}],
+			"mergeStateStatus":"CLEAN"}`), nil
+	}
+	return nil, fmt.Errorf("%s %v is not scripted", name, args)
+}
+
+func (s scripted) RunInput(ctx context.Context, dir string, _ []byte, name string, args ...string) ([]byte, error) {
+	return s.Run(ctx, dir, name, args...)
+}
+
+func TestAReviewerHearsAPullRequestIsAlreadyApprovedBeforeStarting(t *testing.T) {
+	root := t.TempDir()
+	var out bytes.Buffer
+	app := &cli.App{
+		Run: scripted{root: root}, Getenv: func(k string) string { return map[string]string{"XDG_CONFIG_HOME": t.TempDir()}[k] },
+		Dir: root, Stdin: strings.NewReader("n\n"), Stdout: &out, Stderr: &out,
+		IsTerminal: func() bool { return true },
+	}
+	cmd := app.Command()
+	cmd.SetArgs([]string{"start", "9"})
+	require.NoError(t, cmd.ExecuteContext(context.Background()), out.String())
+
+	require.Contains(t, out.String(), "#9 Already approved by ana and ready to merge.")
+	require.Contains(t, out.String(), "Review it anyway? [yes]: No review started.")
+	require.NoDirExists(t, filepath.Join(root, ".prguide"))
+}
+
+// lockedBuffer lets a test read command output while the command waits on input.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestStartHereKeepsAnErrorOnScreenUntilAcknowledged(t *testing.T) {
+	root := t.TempDir()
+	inR, inW := io.Pipe()
+	defer func() { _ = inR.Close() }()
+	var stdout, stderr lockedBuffer
+	env := map[string]string{"XDG_CONFIG_HOME": t.TempDir(), "REX_BLOCK": "block-1"}
+	app := &cli.App{
+		Run:    scripted{root: root, remote: "git@github.com:acme/other.git"},
+		Getenv: func(k string) string { return env[k] },
+		Dir:    root, Stdin: inR, Stdout: &stdout, Stderr: &stderr,
+		IsTerminal: func() bool { return true },
+	}
+	cmd := app.Command()
+	cmd.SetArgs([]string{"start", "--here", "https://github.com/acme/widgets/pull/9"})
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.ExecuteContext(context.Background()) }()
+
+	require.Eventually(t, func() bool {
+		return strings.Contains(stderr.String(), "Press Return to close.")
+	}, time.Second, 5*time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("command exited before Return was pressed: %v", err)
+	default:
+	}
+
+	_, err := inW.Write([]byte("\n"))
+	require.NoError(t, err)
+	require.NoError(t, inW.Close())
+
+	err = <-done
+	require.ErrorContains(t, err, "#9 belongs to acme/widgets, and this checkout's origin remote is acme/other")
+	require.Contains(t, stderr.String(), "prguide: "+err.Error())
+	wantStatus := status.Record{
+		State: status.Failed,
+		Title: "Review acme/widgets#9 - Fix it",
+		Msg:   err.Error(),
+	}.Sequence()
+	require.Contains(t, stdout.String(), wantStatus)
+	require.NoDirExists(t, filepath.Join(root, ".prguide"))
+}
+
+func TestStartHereDoesNotPauseWhenNotWaitingForAPerson(t *testing.T) {
+	cases := []struct {
+		name   string
+		remote string
+		tty    bool
+		args   []string
+	}{
+		{"without a terminal", "git@github.com:acme/other.git", false, []string{"start", "--here", "https://github.com/acme/widgets/pull/9"}},
+		{"without --here", "git@github.com:acme/other.git", true, []string{"start", "https://github.com/acme/widgets/pull/9"}},
+		{"when the person closes input", "", true, []string{"start", "--here", "9"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			var stdout, stderr bytes.Buffer
+			env := map[string]string{"XDG_CONFIG_HOME": t.TempDir(), "REX_BLOCK": "block-1"}
+			app := &cli.App{
+				Run:    scripted{root: root, remote: tc.remote},
+				Getenv: func(k string) string { return env[k] },
+				Dir:    root, Stdin: strings.NewReader(""), Stdout: &stdout, Stderr: &stderr,
+				IsTerminal: func() bool { return tc.tty },
+			}
+			cmd := app.Command()
+			cmd.SetArgs(tc.args)
+			require.Error(t, cmd.ExecuteContext(context.Background()))
+			require.NotContains(t, stderr.String(), "Press Return to close.")
+		})
+	}
+}
+
+func TestTheApprovalReachesTheAgentAndThePerson(t *testing.T) {
+	h := newHarness(t)
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.PR.ApprovedBy = []string{"ana"}
+		return nil
+	})
+	require.NoError(t, err)
+
+	require.Contains(t, h.must("", "context"), "Already approved by ana.\n")
+	require.Contains(t, h.must("", "status"), "Already approved by ana.\n")
+}
+
+func TestVersion(t *testing.T) {
+	h := newHarness(t)
+	require.NotEmpty(t, strings.TrimSpace(h.must("", "version")))
+	require.Contains(t, h.must("", "--version"), "prguide version")
+}
