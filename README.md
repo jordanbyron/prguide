@@ -122,7 +122,7 @@ Make a new agent with the `review` harness, in the repository the pull request b
 
 | Status | When |
 | --- | --- |
-| working | The guide is planning the steps or writing the summary |
+| working | The guide is planning the steps, looking for concerns, drafting comments or writing the summary |
 | blocked | prguide is asking what to look for, the walkthrough is ready, or the review is ready to submit |
 | done | The review is posted |
 | idle | You quit Hunk before posting |
@@ -206,12 +206,13 @@ prguide prompts eject plan --repo
 
 | Prompt | Says |
 | --- | --- |
-| `guide` | The guide's brief: its role and the order of work |
+| `guide` | The guide's brief: its role and how to handle your requests |
 | `reviewer` | The reviewer's brief |
 | `plan` | How to group changes into steps and write the overview |
 | `concerns` | How to file a concern, and how far each depth goes |
 | `lens-bugs`, `lens-design`, `lens-questions` | What each lens looks for |
 | `comments` | How to draft comments in your voice |
+| `walkthrough` | How to hand off the walkthrough once prep is done |
 | `wrapup` | How to write the summary |
 | `nudge-wrapup` | What prguide types to the guide when you press `W` |
 | `nudge-step` | The same for a step change. Empty by default, so stepping costs no agent turn |

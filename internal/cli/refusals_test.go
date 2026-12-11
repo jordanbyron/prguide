@@ -71,17 +71,17 @@ func TestAgentRefusalsAreLogged(t *testing.T) {
 	require.Equal(t, "claude", records[0].Harness)
 	require.Contains(t, records[0].Error, "a.go has no hunk 3")
 
-	require.Equal(t, review.Walkthrough, records[1].Phase)
+	require.Equal(t, review.Reviewing, records[1].Phase)
 	require.Equal(t, "concern add", records[1].Command)
 	require.Equal(t, "reviewer", records[1].Role)
 	require.Equal(t, "codex", records[1].Harness)
 	require.Contains(t, records[1].Error, "b.go:40 is not a line the diff shows")
 
-	require.Equal(t, review.Walkthrough, records[2].Phase)
+	require.Equal(t, review.Reviewing, records[2].Phase)
 	require.Equal(t, "concern add", records[2].Command)
 	require.Contains(t, records[2].Error, "required flag(s)")
 
-	require.Equal(t, review.Walkthrough, records[3].Phase)
+	require.Equal(t, review.Reviewing, records[3].Phase)
 	require.Equal(t, "comment add", records[3].Command)
 	require.Empty(t, records[3].Role)
 	require.Empty(t, records[3].Harness)

@@ -28,18 +28,22 @@ func TestOf(t *testing.T) {
 		name   string
 		review review.Review
 		state  string
+		kind   string
 		msg    string
 	}{
-		{"the guide is planning", review.Review{Phase: review.Planning}, status.Working, "Planning the walkthrough"},
-		{"the person is reading", review.Review{Phase: review.Walkthrough, Steps: steps}, status.Blocked, "Walkthrough ready, 2 steps"},
-		{"the guide is summing up", review.Review{Phase: review.WrapUp}, status.Working, "Writing the summary"},
-		{"the person decides", review.Review{Phase: review.WrapUp, Summary: "Fine."}, status.Blocked, "Ready for you to decide and submit"},
-		{"posted", review.Review{Phase: review.Submitted}, status.Done, "Review posted"},
+		{"the guide is planning", review.Review{Phase: review.Planning}, status.Working, "", "Planning the walkthrough"},
+		{"looking for concerns", review.Review{Phase: review.Reviewing, Steps: steps}, status.Working, "", "Looking for concerns"},
+		{"drafting comments", review.Review{Phase: review.Drafting, Steps: steps}, status.Working, "", "Drafting comments"},
+		{"the person is reading", review.Review{Phase: review.Walkthrough, Steps: steps}, status.Blocked, "question", "Walkthrough ready, 2 steps"},
+		{"the guide is summing up", review.Review{Phase: review.WrapUp}, status.Working, "", "Writing the summary"},
+		{"the person decides", review.Review{Phase: review.WrapUp, Summary: "Fine."}, status.Blocked, "question", "Ready for you to decide and submit"},
+		{"posted", review.Review{Phase: review.Submitted}, status.Done, "", "Review posted"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			rec := status.Of(&c.review)
 			require.Equal(t, c.state, rec.State)
+			require.Equal(t, c.kind, rec.Kind)
 			require.Equal(t, c.msg, rec.Msg)
 		})
 	}

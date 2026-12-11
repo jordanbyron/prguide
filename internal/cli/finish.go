@@ -32,14 +32,7 @@ func (a *App) wrapupCommand() *cobra.Command {
 			}
 			a.sync(ctx, s)
 			r, err := s.store.Update(func(r *review.Review) error {
-				if len(r.Steps) == 0 {
-					return errors.New("the review has no plan yet")
-				}
-				if r.Phase == review.Submitted {
-					return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
-				}
-				r.Phase = review.WrapUp
-				return nil
+				return r.StartWrapUp()
 			})
 			if err != nil {
 				return err
@@ -51,10 +44,7 @@ func (a *App) wrapupCommand() *cobra.Command {
 			if quiet {
 				return nil
 			}
-			approved := len(r.Approved())
-			write(a.Stdout, "Wrapping up #%d: %d comments approved to post, %d pending.\n",
-				r.PR.Number, approved, len(r.Comments)-approved)
-			return s.say(a.Stdout, r, "wrapup")
+			return a.printPhase(ctx, s, r)
 		},
 	}
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "print nothing")
