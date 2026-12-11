@@ -1,6 +1,8 @@
 package review_test
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -56,12 +58,12 @@ func TestSetPlan(t *testing.T) {
 		{
 			name:     "a hunk left out gets a step of its own",
 			plan:     review.Plan{Overview: "o", Steps: []review.PlanStep{step("first", part("a.go", 1)), step("second", whole("b.go"))}},
-			wantRest: []review.Change{{Path: "a.go", Hunks: []review.HunkRef{{Number: 2, Old: [2]int{10, 11}, New: [2]int{11, 13}}}}},
+			wantRest: []review.Change{{Path: "a.go", Additions: 1, Hunks: []review.HunkRef{{Number: 2, Old: [2]int{10, 11}, New: [2]int{11, 13}}}}},
 		},
 		{
 			name:     "a file left out gets a step of its own",
 			plan:     review.Plan{Overview: "o", Steps: []review.PlanStep{step("first", part("a.go", 1)), step("second", part("a.go", 2))}},
-			wantRest: []review.Change{{Path: "b.go"}},
+			wantRest: []review.Change{{Path: "b.go", Additions: 1}},
 		},
 		{
 			name:    "a file the diff does not have",
@@ -321,4 +323,102 @@ func TestThreadInline(t *testing.T) {
 			require.Equal(t, tc.want, tc.thread.Inline())
 		})
 	}
+}
+
+func TestStepContextAndChangeMetadata(t *testing.T) {
+	const testPatch = `diff --git a/a.go b/a.go
+--- a/a.go
++++ b/a.go
+@@ -1,2 +1,3 @@
+ one
++two
+ three
+@@ -10,2 +11,2 @@
+-ten
++TEN
+ twelve
+diff --git a/a_test.go b/a_test.go
+--- a/a_test.go
++++ b/a_test.go
+@@ -1,1 +1,3 @@
+ package a
++func TestA() {}
++func TestB() {}
+`
+	parsed, err := diff.Parse(testPatch)
+	require.NoError(t, err)
+
+	r := &review.Review{Phase: review.Planning}
+	err = r.SetPlan(review.Plan{
+		Overview: "o",
+		Steps: []review.PlanStep{
+			{
+				Title:       "First",
+				Description: "d",
+				Context: []review.StepContext{
+					{Label: " Called from ", Text: " cmd/main.go "},
+					{Label: "Tested by", Text: "a_test.go"},
+				},
+				Changes: []review.PlanChange{
+					{Path: "a.go", Hunks: []int{2}},
+					{Path: "a_test.go"},
+				},
+			},
+		},
+	}, parsed)
+	require.NoError(t, err)
+	require.Equal(t, []review.StepContext{
+		{Label: "Called from", Text: "cmd/main.go"},
+		{Label: "Tested by", Text: "a_test.go"},
+	}, r.Steps[0].Context)
+	require.Equal(t, 1, r.Steps[0].Changes[0].Additions)
+	require.Equal(t, 1, r.Steps[0].Changes[0].Deletions)
+	require.False(t, r.Steps[0].Changes[0].Test)
+	require.Equal(t, 2, r.Steps[0].Changes[1].Additions)
+	require.Equal(t, 0, r.Steps[0].Changes[1].Deletions)
+	require.True(t, r.Steps[0].Changes[1].Test)
+
+	for name, bad := range map[string]review.StepContext{
+		"missing label": {Label: "  ", Text: "something"},
+		"missing text":  {Label: "Called from", Text: "   "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			badReview := &review.Review{Phase: review.Planning}
+			err := badReview.SetPlan(review.Plan{
+				Overview: "o",
+				Steps: []review.PlanStep{{
+					Title:       "Bad",
+					Description: "d",
+					Context:     []review.StepContext{bad},
+					Changes:     []review.PlanChange{{Path: "a.go"}},
+				}},
+			}, parsed)
+			require.ErrorContains(t, err, "context entry needs both label and text")
+		})
+	}
+}
+
+func TestStoreLoadsLegacyReviewWithoutContextOrCommits(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `{
+  "pr": {"repo": "acme/widgets", "number": 7, "title": "Old", "author": "sam", "headSha": "abc"},
+  "phase": "walkthrough",
+  "overview": "Legacy overview",
+  "steps": [{"title": "One", "description": "Desc", "changes": [{"path": "a.go"}]}],
+  "current": 1,
+  "concerns": [],
+  "comments": [],
+  "reviewer": {"done": false},
+  "summary": "",
+  "lastId": 0
+}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "review.json"), []byte(legacy), 0o644))
+
+	r, err := review.Store{Dir: dir}.Load()
+	require.NoError(t, err)
+	require.Empty(t, r.PR.Commits)
+	require.Len(t, r.Steps, 1)
+	require.Empty(t, r.Steps[0].Context)
+	require.Equal(t, "a.go", r.Steps[0].Changes[0].Path)
+	require.False(t, r.Steps[0].Changes[0].Test)
 }

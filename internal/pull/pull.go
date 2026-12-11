@@ -22,7 +22,7 @@ type Runner interface {
 // Fetch reads the pull request that ref names: a number, a URL or a branch.
 func Fetch(ctx context.Context, gh Runner, dir, ref string) (review.PullRequest, error) {
 	out, err := gh.Run(ctx, dir, "gh", "pr", "view", ref, "--json",
-		"number,title,body,author,url,baseRefName,headRefName,headRefOid,mergeCommit,"+standingFields)
+		"number,title,body,author,url,baseRefName,headRefName,headRefOid,mergeCommit,commits,"+standingFields)
 	if err != nil {
 		return review.PullRequest{}, fmt.Errorf("reading the pull request: %w", err)
 	}
@@ -36,6 +36,7 @@ func Fetch(ctx context.Context, gh Runner, dir, ref string) (review.PullRequest,
 		HeadRefOid  string
 		Author      struct{ Login string }
 		MergeCommit struct{ Oid string }
+		Commits     []struct{ MessageHeadline string }
 		standing
 	}
 	if err := json.Unmarshal(out, &raw); err != nil {
@@ -45,10 +46,16 @@ func Fetch(ctx context.Context, gh Runner, dir, ref string) (review.PullRequest,
 	if err != nil {
 		return review.PullRequest{}, err
 	}
+	var commits []string
+	for _, c := range raw.Commits {
+		if headline := strings.TrimSpace(c.MessageHeadline); headline != "" {
+			commits = append(commits, headline)
+		}
+	}
 	pr := review.PullRequest{
 		Repo: repo, Number: raw.Number, Title: raw.Title, Body: raw.Body, URL: raw.URL,
 		Author: raw.Author.Login, BaseRef: raw.BaseRefName, HeadRef: raw.HeadRefName, HeadSHA: raw.HeadRefOid,
-		MergeCommit: raw.MergeCommit.Oid, Standing: raw.read(),
+		MergeCommit: raw.MergeCommit.Oid, Commits: commits, Standing: raw.read(),
 	}
 	if login, err := gh.Run(ctx, dir, "gh", "api", "user", "--jq", ".login"); err == nil {
 		pr.Viewer = strings.TrimSpace(string(login))

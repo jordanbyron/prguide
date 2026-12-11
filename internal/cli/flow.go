@@ -70,6 +70,12 @@ func printPullRequest(w io.Writer, r *review.Review, files []diff.File, diffPath
 	if body := strings.TrimSpace(pr.Body); body != "" {
 		write(w, "\n## Description\n\n%s\n", body)
 	}
+	if len(pr.Commits) > 0 {
+		write(w, "\n## Commits\n\n")
+		for i, headline := range pr.Commits {
+			write(w, "%d. %s\n", i+1, headline)
+		}
+	}
 	write(w, "\n## Changed files\n\nThe full diff is at %s\n", diffPath)
 	for _, f := range files {
 		write(w, "\n%s (+%d -%d)\n", f.Path, f.Additions, f.Deletions)
@@ -216,6 +222,12 @@ func printStep(w io.Writer, r *review.Review, number int) {
 	}
 	step := r.Steps[number-1]
 	write(w, "Step %d of %d: %s\n\n%s\n\n", number, len(r.Steps), step.Title, step.Description)
+	if len(step.Context) > 0 {
+		for _, c := range step.Context {
+			write(w, "%s: %s\n", c.Label, c.Text)
+		}
+		write(w, "\n")
+	}
 	for _, ch := range step.Changes {
 		write(w, "  %s\n", changeLine(ch))
 	}

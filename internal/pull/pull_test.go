@@ -50,7 +50,8 @@ func TestFetch(t *testing.T) {
 	gh := &fakeGH{
 		out: `{"number":42,"title":"Add a thing","body":"b","url":"https://github.com/acme/widgets/pull/42",
 		"baseRefName":"main","headRefName":"thing","headRefOid":"abc123","author":{"login":"sam"},
-		"state":"OPEN","isDraft":true}`,
+		"state":"OPEN","isDraft":true,
+		"commits":[{"messageHeadline":"refactor: extract parser"},{"messageHeadline":"  "},{"messageHeadline":"feat: add thing"}]}`,
 		viewer: "jordan\n",
 	}
 	pr, err := pull.Fetch(context.Background(), gh, "", "42")
@@ -58,8 +59,10 @@ func TestFetch(t *testing.T) {
 	require.Equal(t, review.PullRequest{
 		Repo: "acme/widgets", Number: 42, Title: "Add a thing", Body: "b", Author: "sam", Viewer: "jordan",
 		URL: "https://github.com/acme/widgets/pull/42", BaseRef: "main", HeadRef: "thing", HeadSHA: "abc123",
-		State: "OPEN", IsDraft: true,
+		Commits: []string{"refactor: extract parser", "feat: add thing"},
+		State:   "OPEN", IsDraft: true,
 	}, pr)
+	require.Contains(t, strings.Join(gh.args, " "), "commits")
 
 	gh.viewerErr = errors.New("no user scope")
 	pr, err = pull.Fetch(context.Background(), gh, "", "42")

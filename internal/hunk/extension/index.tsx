@@ -22,10 +22,24 @@ interface HunkRef {
   new: [number, number];
 }
 
+interface StepContext {
+  label: string;
+  text: string;
+}
+
+interface StepChange {
+  path: string;
+  hunks?: HunkRef[];
+  additions?: number;
+  deletions?: number;
+  test?: boolean;
+}
+
 interface Step {
   title: string;
   description: string;
-  changes: { path: string; hunks?: HunkRef[] }[];
+  context?: StepContext[];
+  changes: StepChange[];
 }
 
 interface Anchored {
@@ -230,6 +244,67 @@ function wrap(text: string, width: number): string[] {
   return lines;
 }
 
+function wrapHanging(text: string, firstWidth: number, restWidth: number): string[] {
+  const lines: string[] = [];
+  let first = true;
+  for (const paragraph of text.split("\n")) {
+    let line = "";
+    for (const word of paragraph.split(/\s+/).filter(Boolean)) {
+      const limit = Math.max(1, first ? firstWidth : restWidth);
+      if (line && line.length + 1 + word.length > limit) {
+        lines.push(line);
+        line = word;
+        first = false;
+      } else {
+        line = line ? `${line} ${word}` : word;
+      }
+    }
+    lines.push(line);
+    first = false;
+  }
+  return lines;
+}
+
+/** Shorten a path to fit max columns, dropping leading directories before truncating the filename. */
+function shortenPath(path: string, max: number): string {
+  if (path.length <= max) return path;
+  const parts = path.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const candidate = `…/${parts.slice(i).join("/")}`;
+    if (candidate.length <= max) return candidate;
+  }
+  const base = parts[parts.length - 1] ?? path;
+  return base.length <= max ? base : truncate(base, Math.max(1, max));
+}
+
+function changeStats(change: StepChange, file: ExtensionDiffFile | undefined, whole: boolean) {
+  const hasChangeStats = change.additions !== undefined || change.deletions !== undefined;
+  const additions = whole
+    ? (file?.stats?.additions ?? change.additions ?? 0)
+    : hasChangeStats
+      ? (change.additions ?? 0)
+      : (file?.stats?.additions ?? 0);
+  const deletions = whole
+    ? (file?.stats?.deletions ?? change.deletions ?? 0)
+    : hasChangeStats
+      ? (change.deletions ?? 0)
+      : (file?.stats?.deletions ?? 0);
+  return { additions, deletions };
+}
+
+interface Span {
+  content: string;
+  fg: string;
+}
+
+interface Row {
+  content?: string;
+  fg?: string;
+  spans?: Span[];
+  bg?: string;
+  onMouseDown?: () => void;
+}
+
 function where(item: Anchored) {
   return `${item.path.split("/").pop()}:${item.line}`;
 }
@@ -279,7 +354,7 @@ function commentOnlyReason(pr: Review["pr"]) {
   return "";
 }
 
-function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: ExtensionPaneProps) {
+function GuidePane({ width, theme, actions, keybindings, reviewGeneration, selectedFileId }: ExtensionPaneProps) {
   const { review, files, wholeStep } = useSnapshot();
   const current = review?.current ?? 0;
   const phase = review?.phase;
@@ -303,9 +378,11 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: Ext
   }, [scopeKey, reviewGeneration]);
 
   const text = Math.max(10, width - 2);
-  const rows: { content: string; fg: string; onMouseDown?: () => void }[] = [];
+  const rows: Row[] = [];
   const add = (content: string, fg: string = theme.text, onMouseDown?: () => void) =>
     rows.push({ content: ` ${content}`, fg, onMouseDown });
+  const addSpans = (spans: Span[], bg: string = theme.panel, onMouseDown?: () => void) =>
+    rows.push({ spans: [{ content: " ", fg: theme.text }, ...spans], bg, onMouseDown });
   const addWrapped = (content: string, fg: string = theme.text, indent = "") => {
     for (const line of wrap(content, text - indent.length)) add(indent + line, fg);
   };
@@ -345,15 +422,64 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: Ext
       addWrapped(`Step ${current} of ${review.steps.length}: ${step.title}`, theme.accent);
       add("");
       addWrapped(step.description);
-      const shown = new Set((scope ?? []).map((entry) => entry.fileId));
-      const hidden = step.changes.filter((change) => {
-        const file = files.find((f) => f.path === change.path || f.previousPath === change.path);
-        return !file || !shown.has(file.id);
-      });
-      if (hidden.length > 0) {
+      if (step.context && step.context.length > 0) {
         add("");
-        add("No lines to show", theme.muted);
-        for (const change of hidden) addWrapped(change.path, theme.muted, "  ");
+        for (const entry of step.context) {
+          const prefix = `${entry.label}: `;
+          const firstWord = entry.text.trim().split(/\s+/)[0] ?? "";
+          if (prefix.length <= text - 8 && firstWord.length <= text - prefix.length) {
+            const lines = wrapHanging(entry.text, text - prefix.length, text - 2);
+            lines.forEach((line, i) => {
+              if (i === 0) {
+                addSpans([
+                  { content: prefix, fg: theme.muted },
+                  { content: line, fg: theme.text },
+                ]);
+              } else {
+                add(`  ${line}`, theme.text);
+              }
+            });
+          } else {
+            addWrapped(prefix.trimEnd(), theme.muted);
+            addWrapped(entry.text, theme.text, "  ");
+          }
+        }
+      }
+      const shown = new Set((scope ?? []).map((entry) => entry.fileId));
+      if (step.changes.length > 0) {
+        add("");
+        add(`Files (${step.changes.length})`, theme.accent);
+        for (const change of step.changes) {
+          const file = files.find((f) => f.path === change.path || f.previousPath === change.path);
+          const inScope = file !== undefined && shown.has(file.id);
+          const active = inScope && file.id === selectedFileId;
+          const bg = active ? theme.panelAlt : theme.panel;
+          const tag = change.test ? " (test)" : "";
+          const statSpans: Span[] = [];
+          if (!inScope) {
+            statSpans.push({ content: "no lines", fg: theme.muted });
+          } else {
+            const { additions, deletions } = changeStats(change, file, whole);
+            if (additions > 0) statSpans.push({ content: `+${additions}`, fg: theme.badgeAdded });
+            if (deletions > 0) {
+              if (statSpans.length > 0) statSpans.push({ content: " ", fg: theme.muted });
+              statSpans.push({ content: `-${deletions}`, fg: theme.badgeRemoved });
+            }
+          }
+          const statsWidth = statSpans.reduce((n, span) => n + span.content.length, 0);
+          const reserve = 2 + tag.length + (statsWidth > 0 ? statsWidth + 1 : 0);
+          const nameWidth = Math.max(4, text - reserve);
+          const name = shortenPath(change.path, nameWidth);
+          const gap = statsWidth > 0 ? " ".repeat(Math.max(1, text - 2 - name.length - tag.length - statsWidth)) : "";
+          const spans: Span[] = [
+            { content: active ? "▸ " : "  ", fg: active ? theme.accent : theme.muted },
+            { content: name, fg: inScope ? theme.text : theme.muted },
+          ];
+          if (tag) spans.push({ content: tag, fg: theme.muted });
+          if (gap) spans.push({ content: gap, fg: theme.muted });
+          spans.push(...statSpans);
+          addSpans(spans, bg, inScope ? () => actions.selectFile(file.id) : undefined);
+        }
       }
       // Hunk only offers the unchanged lines between hunks when a file shows
       // whole, so a file split across steps needs a way to show the rest.
@@ -500,14 +626,26 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: Ext
       horizontalScrollbarOptions={{ visible: false }}
     >
       <box style={{ width: "100%", flexDirection: "column", backgroundColor: theme.panel }}>
-        {rows.map((row, i) => (
-          <text
-            key={i}
-            content={row.content}
-            style={{ fg: row.fg, bg: theme.panel }}
-            onMouseDown={row.onMouseDown}
-          />
-        ))}
+        {rows.map((row, i) =>
+          row.spans ? (
+            <box
+              key={i}
+              style={{ width: "100%", height: 1, flexDirection: "row", backgroundColor: row.bg ?? theme.panel }}
+              onMouseDown={row.onMouseDown}
+            >
+              {row.spans.map((span, j) => (
+                <text key={j} content={span.content} style={{ fg: span.fg, bg: row.bg ?? theme.panel }} />
+              ))}
+            </box>
+          ) : (
+            <text
+              key={i}
+              content={row.content ?? ""}
+              style={{ fg: row.fg ?? theme.text, bg: row.bg ?? theme.panel }}
+              onMouseDown={row.onMouseDown}
+            />
+          ),
+        )}
       </box>
     </scrollbox>
   );

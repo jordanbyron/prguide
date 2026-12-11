@@ -110,3 +110,50 @@ func TestParseDropsTheTabAfterAPathWithASpace(t *testing.T) {
 	require.Equal(t, "my file.txt", files[0].Path)
 	require.Equal(t, "my file.txt", files[0].OldPath)
 }
+
+func TestHunkStats(t *testing.T) {
+	files, err := diff.Parse(patch)
+	require.NoError(t, err)
+	main := files[0]
+
+	add, del := main.Hunks[0].Stats()
+	require.Equal(t, 2, add)
+	require.Equal(t, 1, del)
+
+	add, del = main.Hunks[1].Stats()
+	require.Equal(t, 0, add)
+	require.Equal(t, 1, del)
+}
+
+func TestIsTestFile(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"internal/review/review_test.go", true},
+		{"spec/models/user_spec.rb", true},
+		{"test/models/user_test.rb", true},
+		{"src/components/Button.test.tsx", true},
+		{"src/components/Button.spec.ts", true},
+		{"src/__tests__/Button.tsx", true},
+		{"tests/integration.rs", true},
+		{"pkg/test_parser.py", true},
+		{"src/test/java/com/acme/Foo.java", true},
+		{"src/UserTest.java", true},
+		{"Sources/UserTests.swift", true},
+		{"src/UserSpec.kt", true},
+		{"internal/review/review.go", false},
+		{"docs/APISpec.md", false},
+		{"openapi/Spec.yaml", false},
+		{"internal/latest/latest.go", false},
+		{"internal/contest/contest.go", false},
+		{"cmd/testutil/main.go", false},
+		{"README.md", false},
+		{"Makefile", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			require.Equal(t, tc.want, diff.IsTestFile(tc.path))
+		})
+	}
+}
