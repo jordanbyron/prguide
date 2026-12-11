@@ -73,6 +73,56 @@ func printPullRequest(w io.Writer, r *review.Review, files []diff.File, diffPath
 			write(w, "  hunk %d: new lines %d-%d  %s\n", i+1, h.New[0], h.New[1], h.Header)
 		}
 	}
+	if len(pr.Threads) > 0 {
+		printThreads(w, pr.Threads)
+	}
+}
+
+func printThreads(w io.Writer, threads []review.Thread) {
+	write(w, "\n## Existing review threads\n")
+	for _, t := range threads {
+		write(w, "\n- %s\n", threadHeading(t))
+		for _, c := range t.Comments {
+			writeThreadComment(w, c)
+		}
+	}
+}
+
+func threadHeading(t review.Thread) string {
+	loc := t.Path
+	if t.Line > 0 {
+		if t.StartLine > 0 && t.StartLine < t.Line {
+			loc = fmt.Sprintf("%s:%d-%d", t.Path, t.StartLine, t.Line)
+		} else {
+			loc = fmt.Sprintf("%s:%d", t.Path, t.Line)
+		}
+	}
+	if t.Side == diff.Old {
+		loc += " (old)"
+	}
+	var tags []string
+	if t.Resolved {
+		tags = append(tags, "resolved")
+	}
+	if t.Outdated {
+		tags = append(tags, "outdated")
+	}
+	if len(tags) > 0 {
+		return fmt.Sprintf("`%s` [%s]", loc, strings.Join(tags, ", "))
+	}
+	return fmt.Sprintf("`%s`", loc)
+}
+
+func writeThreadComment(w io.Writer, c review.ThreadComment) {
+	lines := strings.Split(strings.TrimSpace(c.Body), "\n")
+	write(w, "  - @%s: %s\n", c.Author, lines[0])
+	for _, line := range lines[1:] {
+		if line == "" {
+			write(w, "\n")
+		} else {
+			write(w, "    %s\n", line)
+		}
+	}
 }
 
 func (a *App) planCommand() *cobra.Command {

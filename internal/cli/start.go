@@ -151,6 +151,9 @@ request picks that review up.`,
 			if strings.TrimSpace(patch) == "" {
 				return errors.New("the pull request has no changes to review")
 			}
+			if pr.Threads, err = pull.Threads(ctx, a.Run, a.Dir, pr); err != nil {
+				return err
+			}
 
 			r, err := beginReview(store, pr, harnessName(cfg.Roles.Reviewer), look, restart)
 			if err != nil {
@@ -461,6 +464,7 @@ func beginReview(store review.Store, pr review.PullRequest, reviewer string, loo
 	if store.Exists() && !restart {
 		return store.Update(func(r *review.Review) error {
 			r.PR.Standing = pr.Standing
+			r.PR.Threads = pr.Threads
 			return nil
 		})
 	}

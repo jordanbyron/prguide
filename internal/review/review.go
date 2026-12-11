@@ -59,6 +59,35 @@ type PullRequest struct {
 	// MergeCommit is set once the pull request is merged.
 	MergeCommit string `json:"mergeCommit,omitempty"`
 	Standing
+	// Threads are existing GitHub review threads on this pull request. They are
+	// read-only context and are never adopted into Comments or posted.
+	Threads []Thread `json:"threads,omitempty"`
+}
+
+// Thread is an existing GitHub pull request review thread: the root inline
+// comment and any replies on it.
+type Thread struct {
+	ID        string          `json:"id"`
+	Path      string          `json:"path"`
+	Line      int             `json:"line,omitempty"`
+	StartLine int             `json:"startLine,omitempty"`
+	Side      diff.Side       `json:"side,omitempty"`
+	Resolved  bool            `json:"resolved,omitempty"`
+	Outdated  bool            `json:"outdated,omitempty"`
+	Comments  []ThreadComment `json:"comments"`
+}
+
+// ThreadComment is one comment in an existing GitHub review thread.
+type ThreadComment struct {
+	Author    string `json:"author"`
+	Body      string `json:"body"`
+	CreatedAt string `json:"createdAt,omitempty"`
+}
+
+// Inline reports whether the thread is active and anchored to a line of the
+// current diff.
+func (t Thread) Inline() bool {
+	return !t.Outdated && !t.Resolved && t.Line > 0 && len(t.Comments) > 0
 }
 
 // Standing is where a pull request stands on GitHub as last read: what CI

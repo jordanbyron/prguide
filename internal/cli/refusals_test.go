@@ -252,6 +252,8 @@ func (s *launchScript) Run(_ context.Context, _, name string, args ...string) ([
 		return []byte(patch), nil
 	case name == "gh" && args[0] == "pr":
 		return []byte(`{"number":9,"title":"Fix it","url":"https://github.com/acme/widgets/pull/9","baseRefName":"main","headRefName":"fix","headRefOid":"head456","author":{"login":"sam"}}`), nil
+	case name == "gh" && args[0] == "api" && args[1] == "graphql":
+		return []byte(`{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}}`), nil
 	case name == "rex":
 		s.rexCalls = append(s.rexCalls, append([]string{name}, args...))
 		if slices.Contains(args, "session.float_block") {

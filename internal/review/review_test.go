@@ -224,3 +224,23 @@ func TestApprovalSaysWhoApprovedAndWhetherItCanMerge(t *testing.T) {
 		})
 	}
 }
+
+func TestThreadInline(t *testing.T) {
+	comment := []review.ThreadComment{{Author: "ana", Body: "why?"}}
+	cases := []struct {
+		name   string
+		thread review.Thread
+		want   bool
+	}{
+		{"active", review.Thread{Path: "a.go", Line: 2, Side: diff.New, Comments: comment}, true},
+		{"outdated", review.Thread{Path: "a.go", Line: 2, Side: diff.New, Outdated: true, Comments: comment}, false},
+		{"resolved", review.Thread{Path: "a.go", Line: 2, Side: diff.New, Resolved: true, Comments: comment}, false},
+		{"unanchored", review.Thread{Path: "a.go", Side: diff.New, Comments: comment}, false},
+		{"empty", review.Thread{Path: "a.go", Line: 2, Side: diff.New}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, tc.thread.Inline())
+		})
+	}
+}
