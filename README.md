@@ -218,7 +218,7 @@ prguide prompts eject plan --repo
 
 A lens is a prompt whose name starts with `lens-`. Add your own by writing one: `~/.config/prguide/prompts/lens-rails.md` makes `rails` a choice at the start of every review, and `.prguide/prompts/lens-migrations.md` does the same for one repository.
 
-Templates can use `{{.PR.Number}}`, `{{.PR.Title}}`, `{{.PR.Author}}`, `{{.PR.URL}}`, `{{.Reviewer}}`, `{{.Worktree}}`, `{{.Diff}}`, `{{.Step}}`, `{{.Lenses}}`, `{{.Depth}}` and `{{.Looking}}`, the text of the chosen lenses.
+Templates can use `{{.PR.Number}}`, `{{.PR.Title}}`, `{{.PR.Author}}`, `{{.PR.URL}}`, `{{.PR.State}}`, `{{.PR.IsDraft}}`, `{{.PR.Viewer}}`, `{{.SelfReview}}`, `{{.Reviewer}}`, `{{.Worktree}}`, `{{.Diff}}`, `{{.Step}}`, `{{.Lenses}}`, `{{.Depth}}` and `{{.Looking}}`, the text of the chosen lenses.
 
 ### Your voice
 
@@ -226,7 +226,7 @@ Templates can use `{{.PR.Number}}`, `{{.PR.Title}}`, `{{.PR.Author}}`, `{{.PR.UR
 
 ## How it fits together
 
-The Go program owns the state and every rule. It puts any change the guide left out of its plan into a last step, "Everything else", so the walkthrough shows every line of the diff even when the agent skipped some. It refuses a comment on a line the diff does not show, since GitHub would reject it at the worst moment. `prguide submit` posts only the comments you approved, and only after you say yes in Hunk, at your own terminal or in the pane it opens when an agent runs it. An agent can record the decision you told it. A pane prguide opens for an agent is marked, so `submit` from there always asks you, even when the harness gives its commands a terminal. That guards against an agent's mistake. It is not a sandbox, since an agent with a shell could call `gh` itself.
+The Go program owns the state and every rule. It puts any change the guide left out of its plan into a last step, "Everything else", so the walkthrough shows every line of the diff even when the agent skipped some. Comments on unchanged lines outside GitHub's diff hunks are kept and folded into the submitted review summary instead of failing at post time, and on your own or closed pull requests only comment reviews are allowed. `prguide submit` posts only the comments you approved, and only after you say yes in Hunk, at your own terminal or in the pane it opens when an agent runs it. An agent can record the decision you told it. A pane prguide opens for an agent is marked, so `submit` from there always asks you, even when the harness gives its commands a terminal. That guards against an agent's mistake. It is not a sandbox, since an agent with a shell could call `gh` itself.
 
 Agents do the judgment and talk to the program through the CLI. `prguide context` tells an agent where to start, and every command ends by saying what comes next, so any agent that can run shell commands can play either role.
 

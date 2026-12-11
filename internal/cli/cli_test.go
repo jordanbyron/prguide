@@ -207,8 +207,8 @@ func TestTheGuidesPathThroughAReview(t *testing.T) {
 	h.must("needs a test", "comment", "add", "--file", "b.go", "--line", "6")
 	require.Empty(t, h.viewer.bodies(), "the overview shows no notes")
 
-	_, err := h.run("x", "comment", "add", "--file", "b.go", "--line", "40")
-	require.ErrorContains(t, err, "b.go:40 is not a line the diff shows")
+	_, err := h.run("x", "comment", "add", "--file", "missing.go", "--line", "40")
+	require.ErrorContains(t, err, "missing.go is not in the diff")
 
 	h.must("needs a test, please", "comment", "set", "c2")
 
@@ -374,8 +374,99 @@ func TestACommentIsCheckedBeforeTheEditorOpens(t *testing.T) {
 	h := newHarness(t)
 	h.must(plan, "plan", "set")
 
-	_, err := h.run("", "comment", "add", "--edit", "--file", "a.go", "--line", "9999")
-	require.ErrorContains(t, err, "a.go:9999 is not a line the diff shows")
+	_, err := h.run("", "comment", "add", "--edit", "--file", "missing.go", "--line", "1")
+	require.ErrorContains(t, err, "missing.go is not in the diff")
+
+	_, err = h.run("", "comment", "add", "--edit", "--file", "a.go", "--line", "2", "--start-line", "5")
+	require.ErrorContains(t, err, "start line 5 is not before line 2")
+}
+
+func TestOffDiffCommentsAreKeptApprovedAndFoldedIntoSummary(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	h.must("Mostly good.", "summary", "set")
+
+	// Agent-drafted off-diff comment starts pending and can be approved.
+	out := h.must("check this unchanged line", "comment", "add", "--file", "b.go", "--line", "40")
+	require.Contains(t, out, "c1 (agent, pending, off-diff) b.go:40")
+
+	// A user note written in Hunk on an expanded unchanged line is adopted as approved off-diff.
+	h.viewer.user = []hunk.Note{{ID: "user:off", Path: "a.go", Side: diff.New, Line: 20, Body: "spotted after expanding"}}
+	require.Contains(t, h.must("", "sync"), "Adopted 1 of your notes")
+
+	r := h.review()
+	require.Len(t, r.Comments, 2)
+	require.True(t, r.Comments[0].OffDiff)
+	require.False(t, r.Comments[0].Approved)
+	require.True(t, r.Comments[1].OffDiff)
+	require.True(t, r.Comments[1].Approved)
+	require.Equal(t, 1, r.Comments[1].Step)
+
+	// Only approved off-diff comment goes into the submitted review body.
+	dry := h.must("", "submit", "--event", "comment", "--dry-run")
+	require.Contains(t, dry, "spotted after expanding")
+	require.NotContains(t, dry, "check this unchanged line")
+	require.Contains(t, dry, `"comments": []`)
+
+	// Approving the agent's off-diff comment includes both in the summary body.
+	h.must("", "comment", "approve", "c1")
+	dry = h.must("", "submit", "--event", "comment", "--dry-run")
+	require.Contains(t, dry, "check this unchanged line")
+	require.Contains(t, dry, "spotted after expanding")
+	require.Contains(t, dry, `"comments": []`)
+}
+
+func TestOwnAndClosedPRsAllowOnlyCommentReviews(t *testing.T) {
+	cases := []struct {
+		name    string
+		viewer  string
+		state   string
+		wantErr string
+	}{
+		{"own PR", "sam", "OPEN", "you opened this pull request"},
+		{"merged PR", "ana", "MERGED", "already merged"},
+		{"closed PR", "ana", "CLOSED", "closed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.must(plan, "plan", "set")
+			h.must("Notes on this change.", "summary", "set")
+			_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+				r.PR.Viewer = tc.viewer
+				r.PR.State = tc.state
+				return nil
+			})
+			require.NoError(t, err)
+
+			_, err = h.run("", "decide", "approve")
+			require.ErrorContains(t, err, tc.wantErr)
+			_, err = h.run("", "decide", "request-changes")
+			require.ErrorContains(t, err, tc.wantErr)
+			_, err = h.run("", "submit", "--event", "approve", "--dry-run")
+			require.ErrorContains(t, err, tc.wantErr)
+
+			h.must("", "decide", "comment")
+			require.Contains(t, h.must("", "submit", "--dry-run"), `"event": "COMMENT"`)
+		})
+	}
+}
+
+func TestWrapupGetsSelfReviewContext(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.PR.Viewer = "sam"
+		r.PR.State = "OPEN"
+		return nil
+	})
+	require.NoError(t, err)
+
+	require.Contains(t, h.must("", "context"), "Self-review: sam opened this pull request.")
+	require.Contains(t, h.must("", "status"), "self-review: you opened this pull request")
+	out := h.must("", "wrapup")
+	require.Contains(t, out, "This is a self-review: sam opened this pull request.")
+	require.Contains(t, out, "Do not thank the author")
 }
 
 func TestThePersonDecidesBeforeTheyPost(t *testing.T) {
@@ -559,8 +650,10 @@ func (s scripted) Run(_ context.Context, _, name string, args ...string) ([]byte
 		return []byte(s.remote + "\n"), nil
 	case name == "gh" && args[0] == "pr":
 		return []byte(`{"number":9,"title":"Fix it","url":"https://github.com/acme/widgets/pull/9","headRefOid":"abc",
-			"author":{"login":"sam"},"latestReviews":[{"author":{"login":"ana"},"state":"APPROVED"}],
+			"author":{"login":"sam"},"state":"OPEN","latestReviews":[{"author":{"login":"ana"},"state":"APPROVED"}],
 			"mergeStateStatus":"CLEAN"}`), nil
+	case name == "gh" && args[0] == "api" && len(args) > 1 && args[1] == "user":
+		return []byte("jordan\n"), nil
 	}
 	return nil, fmt.Errorf("%s %v is not scripted", name, args)
 }

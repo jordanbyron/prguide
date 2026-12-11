@@ -146,12 +146,12 @@ only when the person has said which one they want.`,
 			if err != nil {
 				return err
 			}
-			if _, ok := pull.Events[args[0]]; !ok {
-				return fmt.Errorf("%q is not approve, comment or request-changes", args[0])
-			}
 			if _, err := s.store.Update(func(r *review.Review) error {
 				if r.Phase == review.Submitted {
 					return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
+				}
+				if _, err := pull.Event(r.PR, args[0]); err != nil {
+					return err
 				}
 				r.Event = args[0]
 				return nil
@@ -231,23 +231,34 @@ own.`,
 				if a.byAgent() || !a.IsTerminal() {
 					return a.askToSubmit(ctx, s, event)
 				}
-				// CI may have finished since the checks were last read.
+				// CI and pull request state may have changed since they were last read.
 				if standing, err := pull.Stand(ctx, a.Run, s.folder.Worktree(), r.PR); err == nil {
 					r.PR.Standing = standing
 					_, _ = s.store.Update(func(r *review.Review) error {
 						r.PR.Standing = standing
 						return nil
 					})
+					if sub, err = pull.NewSubmission(r, event, s.cfg.Submit.Footer); err != nil {
+						return err
+					}
 				}
+				approved := r.Approved()
+				offDiff := len(approved) - len(sub.Comments)
 				write(a.Stdout, "%s\n\n", sub.Body)
-				for _, c := range r.Approved() {
-					write(a.Stdout, "%s\n\n", commentLine(c))
+				for _, c := range approved {
+					if !c.OffDiff {
+						write(a.Stdout, "%s\n\n", commentLine(c))
+					}
 				}
-				if pending := len(r.Comments) - len(sub.Comments); pending > 0 {
+				if pending := len(r.Comments) - len(approved); pending > 0 {
 					write(a.Stdout, "%d pending comments are not approved and stay behind.\n", pending)
 				}
 				write(a.Stdout, "Checks: %s\n\n", checksLine(r.PR.Checks))
-				write(a.Stdout, "Post this to #%d as %q with %d comments? [y/N] ", r.PR.Number, event, len(sub.Comments))
+				if offDiff > 0 {
+					write(a.Stdout, "Post this to #%d as %q with %d comments (%d in summary)? [y/N] ", r.PR.Number, event, len(approved), offDiff)
+				} else {
+					write(a.Stdout, "Post this to #%d as %q with %d comments? [y/N] ", r.PR.Number, event, len(approved))
+				}
 				answer, _ := bufio.NewReader(a.Stdin).ReadString('\n')
 				if strings.ToLower(strings.TrimSpace(answer)) != "y" {
 					if report != "" {

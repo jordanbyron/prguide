@@ -45,15 +45,19 @@ func Fetch(ctx context.Context, gh Runner, dir, ref string) (review.PullRequest,
 	if err != nil {
 		return review.PullRequest{}, err
 	}
-	return review.PullRequest{
+	pr := review.PullRequest{
 		Repo: repo, Number: raw.Number, Title: raw.Title, Body: raw.Body, URL: raw.URL,
 		Author: raw.Author.Login, BaseRef: raw.BaseRefName, HeadRef: raw.HeadRefName, HeadSHA: raw.HeadRefOid,
 		MergeCommit: raw.MergeCommit.Oid, Standing: raw.read(),
-	}, nil
+	}
+	if login, err := gh.Run(ctx, dir, "gh", "api", "user", "--jq", ".login"); err == nil {
+		pr.Viewer = strings.TrimSpace(string(login))
+	}
+	return pr, nil
 }
 
 // standingFields are the fields of gh pr view's JSON that standing reads.
-const standingFields = "statusCheckRollup,latestReviews,mergeStateStatus"
+const standingFields = "statusCheckRollup,latestReviews,mergeStateStatus,state,isDraft"
 
 // standing is how GitHub reports where a pull request stands. The rollup
 // lists check runs and commit statuses: a check run has a name, a status and
@@ -71,10 +75,16 @@ type standing struct {
 		State  string
 	}
 	MergeStateStatus string
+	State            string
+	IsDraft          bool
 }
 
 func (r standing) read() review.Standing {
-	s := review.Standing{Checks: r.checks()}
+	s := review.Standing{
+		State:   r.State,
+		IsDraft: r.IsDraft,
+		Checks:  r.checks(),
+	}
 	for _, rv := range r.LatestReviews {
 		if rv.State == "APPROVED" {
 			s.ApprovedBy = append(s.ApprovedBy, rv.Author.Login)
@@ -309,6 +319,21 @@ var Events = map[string]string{
 	"request-changes": "REQUEST_CHANGES",
 }
 
+// Event returns GitHub's API event name for event, or an error when event is
+// unknown or not allowed on pr.
+func Event(pr review.PullRequest, event string) (string, error) {
+	apiEvent, ok := Events[event]
+	if !ok {
+		return "", fmt.Errorf("%q is not approve, comment or request-changes", event)
+	}
+	if event != "comment" {
+		if reason := pr.CommentOnlyReason(); reason != "" {
+			return "", fmt.Errorf("only a comment review is allowed because %s", reason)
+		}
+	}
+	return apiEvent, nil
+}
+
 // Submission is the body gh sends to GitHub's create-review endpoint.
 type Submission struct {
 	CommitID string              `json:"commit_id"`
@@ -328,28 +353,61 @@ type SubmissionComment struct {
 }
 
 // NewSubmission builds what would be posted for r, concluding with event.
-// Comments the person has not approved are left out.
+// Comments the person has not approved are left out, and approved off-diff
+// comments are folded into the review body instead of sent inline.
 func NewSubmission(r *review.Review, event, footer string) (Submission, error) {
-	apiEvent, ok := Events[event]
-	if !ok {
-		return Submission{}, fmt.Errorf("%q is not approve, comment or request-changes", event)
+	apiEvent, err := Event(r.PR, event)
+	if err != nil {
+		return Submission{}, err
 	}
-	body := strings.TrimSpace(r.Summary)
-	if footer != "" {
-		body = strings.TrimSpace(body + "\n\n" + footer)
-	}
-	if body == "" && apiEvent != "APPROVE" {
-		return Submission{}, fmt.Errorf("a %s review needs a summary", event)
-	}
-	sub := Submission{CommitID: r.PR.HeadSHA, Event: apiEvent, Body: body, Comments: []SubmissionComment{}}
+	sub := Submission{CommitID: r.PR.HeadSHA, Event: apiEvent, Comments: []SubmissionComment{}}
+	var offDiff []review.Comment
 	for _, c := range r.Approved() {
+		if c.OffDiff {
+			offDiff = append(offDiff, c)
+			continue
+		}
 		sc := SubmissionComment{Path: c.Path, Line: c.Line, Side: string(c.Side), Body: c.Body}
 		if c.StartLine != 0 {
 			sc.StartLine, sc.StartSide = c.StartLine, string(c.Side)
 		}
 		sub.Comments = append(sub.Comments, sc)
 	}
+	var parts []string
+	if summary := strings.TrimSpace(r.Summary); summary != "" {
+		parts = append(parts, summary)
+	}
+	if len(offDiff) > 0 {
+		parts = append(parts, formatOffDiff(offDiff))
+	}
+	if trimmedFooter := strings.TrimSpace(footer); trimmedFooter != "" {
+		parts = append(parts, trimmedFooter)
+	}
+	sub.Body = strings.Join(parts, "\n\n")
+	if sub.Body == "" && apiEvent != "APPROVE" {
+		return Submission{}, fmt.Errorf("a %s review needs a summary", event)
+	}
 	return sub, nil
+}
+
+func formatOffDiff(comments []review.Comment) string {
+	var b strings.Builder
+	b.WriteString("### Comments outside the diff")
+	for _, c := range comments {
+		fmt.Fprintf(&b, "\n\n**`%s`**", commentLocation(c))
+		if c.Side == diff.Old {
+			b.WriteString(" (old)")
+		}
+		fmt.Fprintf(&b, "\n\n%s", strings.TrimSpace(c.Body))
+	}
+	return b.String()
+}
+
+func commentLocation(c review.Comment) string {
+	if c.StartLine != 0 {
+		return fmt.Sprintf("%s:%d-%d", c.Path, c.StartLine, c.Line)
+	}
+	return fmt.Sprintf("%s:%d", c.Path, c.Line)
 }
 
 // Post sends the submission and returns the URL of the review it created.

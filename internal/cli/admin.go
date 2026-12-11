@@ -161,6 +161,23 @@ folder applies everywhere.`,
 	return cmd
 }
 
+// prStateLine describes a pull request's state when it is draft, closed or
+// merged, or "" for an ordinary open pull request.
+func prStateLine(pr review.PullRequest) string {
+	switch {
+	case pr.Closed() && pr.IsDraft:
+		return pr.State + " (draft)"
+	case pr.Closed():
+		return pr.State
+	case pr.IsDraft && pr.State != "":
+		return pr.State + " (draft)"
+	case pr.IsDraft:
+		return "draft"
+	default:
+		return ""
+	}
+}
+
 // checksLine sums the CI checks up in a line, failures first and by name.
 func checksLine(checks []review.Check) string {
 	if len(checks) == 0 {
@@ -268,6 +285,12 @@ func (a *App) statusCommand() *cobra.Command {
 				return err
 			}
 			write(a.Stdout, "#%d %s\nphase: %s\nchecks: %s\n", r.PR.Number, r.PR.Title, r.Phase, checksLine(r.PR.Checks))
+			if state := prStateLine(r.PR); state != "" {
+				write(a.Stdout, "state: %s\n", state)
+			}
+			if r.PR.Own() {
+				write(a.Stdout, "self-review: you opened this pull request\n")
+			}
 			if approval := r.PR.Approval(); approval != "" {
 				write(a.Stdout, "%s\n", approval)
 			}

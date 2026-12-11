@@ -4,7 +4,7 @@ List the concerns with `prguide concern list`. For each one worth raising with t
 
     prguide comment add --file PATH --line N --body "…"
 
-`--start-line` makes the comment span several lines, and `--side old` puts it on a removed line. The line must be one the diff shows.
+`--start-line` makes the comment span several lines, and `--side old` puts it on a removed line. Prefer lines the diff shows so GitHub posts the comment inline; a comment on an unchanged line outside the diff hunks is folded into the review summary instead.
 
 A `question` concern becomes a question to the author, asked plainly. A `design` concern becomes a suggestion with its reason, and a low one is best marked as a nit the author is free to skip.
 

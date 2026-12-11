@@ -59,6 +59,9 @@ interface Review {
     number: number;
     title: string;
     author: string;
+    state?: string;
+    isDraft?: boolean;
+    viewer?: string;
     checks?: { name: string; state: string }[];
     approvedBy?: string[];
     mergeable?: boolean;
@@ -70,7 +73,7 @@ interface Review {
   current: number;
   concerns: (Anchored & { note: string; kind?: string; severity?: string; source?: string })[];
   nits?: boolean;
-  comments: (Anchored & { body: string; author: string; approved?: boolean })[];
+  comments: (Anchored & { body: string; author: string; approved?: boolean; offDiff?: boolean })[];
   reviewer: { harness?: string; done: boolean };
   lenses?: string[];
   depth?: string;
@@ -265,6 +268,17 @@ const decisions: Record<string, string> = {
   "Request changes": "request-changes",
 };
 
+function isOwnPR(pr: Review["pr"]) {
+  return Boolean(pr.viewer && pr.author.toLowerCase() === pr.viewer.toLowerCase());
+}
+
+function commentOnlyReason(pr: Review["pr"]) {
+  if (isOwnPR(pr)) return "your own PR";
+  if (pr.state === "MERGED") return "PR is merged";
+  if (pr.state && pr.state !== "OPEN") return "PR is closed";
+  return "";
+}
+
 function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: ExtensionPaneProps) {
   const { review, files, wholeStep } = useSnapshot();
   const current = review?.current ?? 0;
@@ -302,7 +316,11 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: Ext
     add("Waiting for the review…", theme.muted);
   } else {
     addWrapped(`#${review.pr.number} ${review.pr.title}`, theme.accent);
-    add(`by ${review.pr.author}`, theme.muted);
+    const prTags: string[] = [];
+    if (review.pr.isDraft) prTags.push("draft");
+    if (review.pr.state && review.pr.state !== "OPEN") prTags.push(review.pr.state.toLowerCase());
+    if (isOwnPR(review.pr)) prTags.push("your PR");
+    addWrapped(`by ${review.pr.author}${prTags.length > 0 ? ` · ${prTags.join(" · ")}` : ""}`, theme.muted);
     const checks = checksLine(review.pr.checks);
     const checksColor = checks.failed > 0 ? theme.badgeRemoved : theme.muted;
     if (phase !== "walkthrough" || current === 0 || checks.failed > 0) addWrapped(checks.text, checksColor);
@@ -405,6 +423,11 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: Ext
         lines.forEach((line, i) =>
           add((i === 0 ? `${mark} ` : "  ") + line, i === 0 ? theme.text : theme.muted, () => reveal(comment)),
         );
+        if (comment.offDiff) {
+          for (const line of wrap("off-diff · goes in summary", text - 2)) {
+            add(`  ${line}`, theme.accent, () => reveal(comment));
+          }
+        }
       }
     };
     const pending = comments.filter((c) => !c.approved);
@@ -416,11 +439,15 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: Ext
 
     if (phase === "wrapup") {
       add("");
-      const decided = Object.keys(decisions).find((label) => decisions[label] === review.event);
+      const onlyReason = commentOnlyReason(review.pr);
+      const allowed = onlyReason ? ["Comment only"] : Object.keys(decisions);
+      const decided = allowed.find((label) => decisions[label] === review.event);
       addWrapped(
-        decided
-          ? `You asked for ${decided}. ${key("wrapUp")} offers it first, then confirms before posting.`
-          : `${key("wrapUp")} posts it: choose comment only, approve or request changes, then confirm.`,
+        onlyReason
+          ? `${key("wrapUp")} posts a comment review (${onlyReason}), then confirms before posting.`
+          : decided
+            ? `You asked for ${decided}. ${key("wrapUp")} offers it first, then confirms before posting.`
+            : `${key("wrapUp")} posts it: choose comment only, approve or request changes, then confirm.`,
         theme.muted,
       );
     }
@@ -548,7 +575,8 @@ function noteLabel(note: ReviewNote, review: Review | null, index: number): stri
   let prefix: string;
   if (comment) {
     const status = comment.approved ? "approved" : "pending";
-    prefix = `${comment.id} (${[line, status].filter(Boolean).join(", ")})`;
+    const tags = [line, status, comment.offDiff ? "off-diff" : ""].filter(Boolean).join(", ");
+    prefix = `${comment.id} (${tags})`;
   } else if (concern) {
     prefix = `${concern.id} (${[line, concern.kind || "concern"].filter(Boolean).join(", ")})`;
   } else {
@@ -754,7 +782,9 @@ export default function registerGuide(hunk: HunkExtensionAPI) {
     const review = snapshot.review;
     const editSummary = "Edit the summary";
     const goBack = "Back to the walkthrough";
-    const labels = Object.keys(decisions).sort(
+    const onlyReason = commentOnlyReason(review.pr);
+    const allowed = onlyReason ? ["Comment only"] : Object.keys(decisions);
+    const labels = allowed.sort(
       (a, b) => Number(decisions[b] === review.event) - Number(decisions[a] === review.event),
     );
     const approval = approvalLine(review.pr);
@@ -782,11 +812,19 @@ export default function registerGuide(hunk: HunkExtensionAPI) {
       ctx.notify("The review changed while the menu was open. Press again to post it.", "warning");
       return;
     }
-    const total = latest.comments.filter((c) => c.approved).length;
+    const latestOnly = commentOnlyReason(latest.pr);
+    if (event !== "comment" && latestOnly) {
+      ctx.notify(`Only a comment review is allowed (${latestOnly}). Press again to post.`, "warning");
+      return;
+    }
+    const approved = latest.comments.filter((c) => c.approved);
+    const total = approved.length;
+    const offDiff = approved.filter((c) => c.offDiff).length;
     const held = latest.comments.length - total;
     const checks = checksLine(latest.pr.checks);
     const warning =
       (checks.failed + checks.pending > 0 ? `${checks.text}. ` : "") +
+      (offDiff > 0 ? `${offDiff} off-diff comment${offDiff === 1 ? "" : "s"} will be added to the summary. ` : "") +
       (held > 0 ? `${held} pending comment${held === 1 ? " is" : "s are"} not approved and will stay behind. ` : "");
     const confirmed = await ctx.dialogs.confirm({
       title: `${choice}: post the summary and ${total} comment${total === 1 ? "" : "s"} to #${review.pr.number}?`,

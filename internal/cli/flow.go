@@ -57,6 +57,12 @@ func printPullRequest(w io.Writer, r *review.Review, files []diff.File, diffPath
 	pr := r.PR
 	write(w, "# #%d %s\n\n%s by %s\n%s into %s, %.8s..%.8s\n", pr.Number, pr.Title, pr.URL, pr.Author,
 		pr.HeadRef, pr.BaseRef, pr.BaseSHA, pr.HeadSHA)
+	if state := prStateLine(pr); state != "" {
+		write(w, "State: %s\n", state)
+	}
+	if pr.Own() {
+		write(w, "Self-review: %s opened this pull request.\n", pr.Viewer)
+	}
 	write(w, "Checks: %s\n", checksLine(pr.Checks))
 	if approval := pr.Approval(); approval != "" {
 		write(w, "%s\n", approval)

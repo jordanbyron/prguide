@@ -42,8 +42,23 @@ func kindOf(c review.Concern) string {
 	return c.Kind
 }
 
+func commentWhere(c review.Comment) string {
+	loc := fmt.Sprintf("%s:%d", c.Path, c.Line)
+	if c.StartLine != 0 {
+		loc = fmt.Sprintf("%s:%d-%d", c.Path, c.StartLine, c.Line)
+	}
+	if c.Side == diff.Old {
+		return loc + " (old)"
+	}
+	return loc
+}
+
 func commentLine(c review.Comment) string {
-	return fmt.Sprintf("%s (%s, %s) %s  %s", c.ID, c.Author, standing(c), where(c.Path, c.Side, c.Line), c.Body)
+	tags := []string{c.Author, standing(c)}
+	if c.OffDiff {
+		tags = append(tags, "off-diff")
+	}
+	return fmt.Sprintf("%s (%s) %s  %s", c.ID, strings.Join(tags, ", "), commentWhere(c), c.Body)
 }
 
 // standing says whether a comment will be posted.
@@ -76,7 +91,11 @@ func concernNote(c review.Concern) hunk.Note {
 }
 
 func commentNote(c review.Comment) hunk.Note {
-	return hunk.Note{Path: c.Path, Side: c.Side, Line: c.Line, Label: c.ID + commentMark + " · " + standing(c), Body: c.Body}
+	label := c.ID + commentMark + " · " + standing(c)
+	if c.OffDiff {
+		label += " · off-diff"
+	}
+	return hunk.Note{Path: c.Path, Side: c.Side, Line: c.Line, Label: label, Body: c.Body}
 }
 
 // showComment puts the comment's current text in the viewer and takes down
@@ -388,9 +407,11 @@ func (a *App) commentCommand() *cobra.Command {
 			case file == "" || line == 0:
 				return errors.New("say where the comment goes: --file and --line, or --from with a concern's id")
 			}
-			if err := review.CheckRange(files, draft.Path, draft.Side, draft.StartLine, draft.Line); err != nil {
+			offDiff, err := review.CheckRange(files, draft.Path, draft.Side, draft.StartLine, draft.Line)
+			if err != nil {
 				return err
 			}
+			draft.OffDiff = offDiff
 			if edit {
 				var saved bool
 				if draft.Body, saved, err = a.editText(ctx, s, "new-comment", body, anchorHelp(files, draft)); err != nil {
@@ -694,7 +715,14 @@ func (a *App) commentFor(ctx context.Context, s *session, id string) (c review.C
 
 func anchorHelp(files []diff.File, c review.Comment) string {
 	file, _ := diff.Find(files, c.Path)
-	return fmt.Sprintf("%s\n> %s", where(c.Path, c.Side, c.Line), strings.TrimSpace(file.Excerpt(c.Side, c.Line)))
+	head := commentWhere(c)
+	if c.OffDiff {
+		head += " (off-diff: will be included in the review summary)"
+	}
+	if excerpt := strings.TrimSpace(file.Excerpt(c.Side, c.Line)); excerpt != "" {
+		return fmt.Sprintf("%s\n> %s", head, excerpt)
+	}
+	return head
 }
 
 const draftMarker = "<!-- prguide: everything from this line down is ignored."
