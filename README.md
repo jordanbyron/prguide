@@ -48,9 +48,9 @@ A dependency bump wants `bugs` and `quick`. A teammate's new subsystem wants eve
 3. **Concerns.** A concern marks a line you should look hard at. It shows inline in the diff and never gets posted. There are three kinds. A bug, marked `!`, is something that could go wrong. A design concern, marked `~`, is about naming, where behavior lives, how small an interface is, or how well the change fits the domain model and the code around it. A question, marked `?`, is one only the author can answer. Minor ones, filed as `low`, are nits. They stay folded behind a count until you press `x`.
    ![A step with a design concern, a question and a pending comment inline](docs/images/step.png)
 
-4. **Comments.** Drafts sit inline on the lines they are about. Put the cursor on one and press `ctrl+e` to open it in your editor, which floats over Hunk. Save and close, and Hunk shows the new text. Empty the file to drop the comment. On a line with no comment, `ctrl+e` starts a new one. On a concern, it starts a comment from the concern's text. Notes you write with Hunk's own `c` key become comments too.
+4. **Comments.** Drafts sit inline on the lines they are about. Put the cursor on one and press `ctrl+e` to open it in your editor, which floats over Hunk. Save and close, and Hunk shows the new text. Empty the file to drop the comment, or quit with a non-zero status such as `:cq` in Vim to cancel without changing anything. On a line with no comment, `ctrl+e` starts a new one. On a concern, it starts a comment from the concern's text. Notes you write with Hunk's own `c` key become comments too.
 
-   A comment the guide drafted is pending, and only approved comments are posted. Press `Y` on one to approve it, and `Y` again to hold it back. A comment you write, or open in your editor and close, is approved as it stands. If the guide rewrites a comment, it goes back to pending, because you have not seen the new text.
+   A comment the guide drafted is pending, and only approved comments are posted. Press `Y` on one to approve it, and `Y` again to hold it back. Press `-` to drop it outright. A comment you write, or open in your editor and close, is approved as it stands. If the guide rewrites a comment, it goes back to pending, because you have not seen the new text.
    ![The editor floating against the right edge, with the diff beside it](docs/images/editor.png)
 
 5. **Final review.** Press `W`. The guide writes a summary, and one screen shows it with the checks, the comments that will go out and the pending ones that will stay behind. `S` opens the summary in your editor. Press `W` again, choose comment only, approve or request changes, and confirm. The confirmation warns you when a check is failing or still running, and says how many pending comments it is leaving behind. That posts one GitHub review.
@@ -80,6 +80,7 @@ Close the tab whenever you like. `prguide start <pr>` again picks the review up 
 | `O` | Back to the overview |
 | `ctrl+e` | Edit the comment under the cursor, or write a new one |
 | `Y` | Approve the comment under the cursor, or hold it back |
+| `-` | Drop the comment under the cursor |
 | `A` | Summon or dismiss the guide, to ask it something |
 | `o` | Open the pull request on GitHub, or the review once it is posted |
 | `Z` | Show the step's files whole, or go back to the step's changes |
@@ -90,7 +91,7 @@ Close the tab whenever you like. `prguide start <pr>` again picks the review up 
 
 These sit beside the keys Hunk already has, so one habit covers both. Hunk moves by hunk with `[` and `]`, by comment with `{` and `}`, and by file with `,` and `.`, so steps are the same keys shifted, `<` and `>`. Hunk's `e` opens the file in your editor and `ctrl+e` opens the comment. Hunk's `a` toggles agent notes and `A` calls the agent. Hunk's `z` shows unchanged lines and `Z` shows whole files. `o` opens the pull request, as it does in agent-inbox. Once the review is posted, `o` opens the posted review instead and the guide pane offers only that and `q` to quit. Everything else is Hunk's own: `c` writes a note, which becomes a comment, `/` searches, and `?` lists every key.
 
-Rebind any of them in Hunk's own `[keybindings]` table under the names `prguide.next`, `prguide.previous`, `prguide.overview`, `prguide.editComment`, `prguide.approve`, `prguide.chat`, `prguide.openPR`, `prguide.wholeFiles`, `prguide.nits`, `prguide.editSummary`, `prguide.wrapUp` and `prguide.togglePane`.
+Rebind any of them in Hunk's own `[keybindings]` table under the names `prguide.next`, `prguide.previous`, `prguide.overview`, `prguide.editComment`, `prguide.approve`, `prguide.dropComment`, `prguide.chat`, `prguide.openPR`, `prguide.wholeFiles`, `prguide.nits`, `prguide.editSummary`, `prguide.wrapUp` and `prguide.togglePane`.
 
 ## Two agents
 

@@ -392,8 +392,12 @@ func (a *App) commentCommand() *cobra.Command {
 				return err
 			}
 			if edit {
-				if draft.Body, err = a.editText(ctx, s, "new-comment", body, anchorHelp(files, draft)); err != nil {
+				var saved bool
+				if draft.Body, saved, err = a.editText(ctx, s, "new-comment", body, anchorHelp(files, draft)); err != nil {
 					return err
+				}
+				if !saved {
+					return nil
 				}
 				if draft.Body == "" {
 					write(a.Stdout, "Nothing written, so no comment was added.\n")
@@ -497,8 +501,8 @@ func (a *App) commentCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			text, err := a.editText(ctx, s, c.ID, c.Body, anchorHelp(files, c))
-			if err != nil {
+			text, saved, err := a.editText(ctx, s, c.ID, c.Body, anchorHelp(files, c))
+			if err != nil || !saved {
 				if created {
 					_, _ = s.store.Update(func(r *review.Review) error {
 						_, err := r.RemoveComment(c.ID)
@@ -696,16 +700,17 @@ func anchorHelp(files []diff.File, c review.Comment) string {
 const draftMarker = "<!-- prguide: everything from this line down is ignored."
 
 // editText opens text in the person's editor in a Rex pane beside the viewer
-// and returns what they saved, once they close it.
-func (a *App) editText(ctx context.Context, s *session, name, text, help string) (string, error) {
+// and returns what they saved, once they close it. A non-zero exit from the
+// editor abandons the edit: saved is false and err is nil.
+func (a *App) editText(ctx context.Context, s *session, name, text, help string) (string, bool, error) {
 	if err := os.MkdirAll(s.folder.Drafts(), 0o755); err != nil {
-		return "", fmt.Errorf("creating %s: %w", s.folder.Drafts(), err)
+		return "", false, fmt.Errorf("creating %s: %w", s.folder.Drafts(), err)
 	}
 	path := filepath.Join(s.folder.Drafts(), name+".md")
 	content := fmt.Sprintf("%s\n\n%s\n%s\nSave and close to update the review. Leave the text empty to drop it.\n-->\n",
 		text, draftMarker, help)
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		return "", fmt.Errorf("writing the draft: %w", err)
+		return "", false, fmt.Errorf("writing the draft: %w", err)
 	}
 	// A floating guide may be out of sight, so the editor never splits it.
 	anchor := a.Getenv("REX_BLOCK")
@@ -725,26 +730,31 @@ func (a *App) editText(ctx context.Context, s *session, name, text, help string)
 		Command: []string{"sh", "-c", editor + ` "$1" && : > "$2"`, "sh", path, done},
 	}
 	split := rex.Split{Anchor: anchor, Direction: s.cfg.Layout.Editor, Ratio: s.cfg.Layout.EditorRatio, Focus: true}
+	var block string
+	var err error
 	if split.Direction == "float" {
-		block, err := a.runFloating(ctx, pane, split, s.cfg.Layout.FloatBounds())
-		if err != nil {
-			return "", err
+		block, err = a.runFloating(ctx, pane, split, s.cfg.Layout.FloatBounds())
+	} else {
+		block, err = rex.OpenSplit(ctx, a.Run, pane, split)
+		if err == nil {
+			rex.Wait(ctx, a.Run, block)
 		}
-		if _, err := os.Stat(done); err != nil {
-			// Rex keeps a pane whose program failed, and nobody wants it.
-			_ = rex.Close(ctx, a.Run, block)
-			return "", errors.New("the editor did not exit cleanly, so nothing was saved")
-		}
-	} else if err := rex.RunSplit(ctx, a.Run, pane, split); err != nil {
-		return "", err
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if _, err := os.Stat(done); err != nil {
+		// Rex keeps a pane whose program failed, and nobody wants it.
+		_ = rex.Close(ctx, a.Run, block)
+		return "", false, nil
 	}
 	_ = os.Remove(done)
 	saved, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("reading the draft: %w", err)
+		return "", false, fmt.Errorf("reading the draft: %w", err)
 	}
 	edited, _, _ := strings.Cut(string(saved), draftMarker)
-	return strings.TrimSpace(edited), nil
+	return strings.TrimSpace(edited), true, nil
 }
 
 // runFloating runs a pane in a layer over the viewer and returns once its

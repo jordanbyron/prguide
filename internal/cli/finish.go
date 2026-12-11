@@ -121,8 +121,8 @@ func (a *App) summaryCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			text, err := a.editText(cmd.Context(), s, "summary", r.Summary, "The summary that opens your review.")
-			if err != nil {
+			text, saved, err := a.editText(cmd.Context(), s, "summary", r.Summary, "The summary that opens your review.")
+			if err != nil || !saved {
 				return err
 			}
 			return save(s, text)

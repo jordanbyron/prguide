@@ -122,6 +122,8 @@ type harness struct {
 	offline bool
 	// ran, when set, collects the programs commands run instead of failing the test.
 	ran *[]string
+	// runner, when set, replaces the default noPrograms runner.
+	runner cli.Runner
 }
 
 func newHarness(t *testing.T) *harness {
@@ -142,8 +144,12 @@ func newHarness(t *testing.T) *harness {
 func (h *harness) run(stdin string, args ...string) (string, error) {
 	h.t.Helper()
 	var out bytes.Buffer
+	runner := h.runner
+	if runner == nil {
+		runner = noPrograms{h.t, h.offline, h.ran}
+	}
 	app := &cli.App{
-		Run: noPrograms{h.t, h.offline, h.ran}, Getenv: func(k string) string { return h.env[k] }, Dir: h.dir,
+		Run: runner, Getenv: func(k string) string { return h.env[k] }, Dir: h.dir,
 		Stdin: strings.NewReader(stdin), Stdout: &out, Stderr: &out,
 		IsTerminal: func() bool { return h.tty },
 		NewViewer:  func(string) cli.Viewer { return h.viewer },
@@ -674,4 +680,180 @@ func TestVersion(t *testing.T) {
 	h := newHarness(t)
 	require.NotEmpty(t, strings.TrimSpace(h.must("", "version")))
 	require.Contains(t, h.must("", "--version"), "prguide version")
+}
+
+// fakeEditor stands in for rex opening an editor pane: split records the draft
+// and marker paths, and wait simulates the editor writing to the draft and
+// creating the marker only on a clean exit.
+type fakeEditor struct {
+	write   *string
+	save    bool
+	openErr error
+	draft   string
+	done    string
+	closed  []string
+	floated bool
+}
+
+func (e *fakeEditor) Run(_ context.Context, _, name string, args ...string) ([]byte, error) {
+	if name != "rex" || len(args) == 0 {
+		return nil, fmt.Errorf("unexpected call to %s %v", name, args)
+	}
+	switch args[0] {
+	case "split":
+		if e.openErr != nil {
+			return nil, e.openErr
+		}
+		e.draft, e.done = args[len(args)-2], args[len(args)-1]
+		return []byte(`{"block_ids":["block-1"]}`), nil
+	case "api":
+		e.floated = true
+		return []byte(`{"layer_id":"layer-1"}`), nil
+	case "wait":
+		if e.write != nil {
+			if err := os.WriteFile(e.draft, []byte(*e.write), 0o644); err != nil {
+				return nil, err
+			}
+		}
+		if e.save {
+			if err := os.WriteFile(e.done, nil, 0o644); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	case "block":
+		if len(args) >= 3 && args[1] == "close" {
+			e.closed = append(e.closed, args[2])
+			return nil, nil
+		}
+	}
+	return nil, fmt.Errorf("unexpected rex %v", args)
+}
+
+func (e *fakeEditor) RunInput(ctx context.Context, dir string, _ []byte, name string, args ...string) ([]byte, error) {
+	return e.Run(ctx, dir, name, args...)
+}
+
+func TestEditorCancelLeavesReviewUntouched(t *testing.T) {
+	for _, layout := range []string{"float", "right"} {
+		t.Run(layout, func(t *testing.T) {
+			setup := func(t *testing.T) *harness {
+				t.Helper()
+				h := newHarness(t)
+				if layout != "float" {
+					cfgPath := filepath.Join(filepath.Dir(filepath.Dir(h.dir)), "config.toml")
+					require.NoError(t, os.WriteFile(cfgPath, []byte("[layout]\neditor = \""+layout+"\"\n"), 0o644))
+				}
+				h.must(plan, "plan", "set")
+				return h
+			}
+
+			t.Run("editing an existing comment", func(t *testing.T) {
+				h := setup(t)
+				h.must("needs a test", "comment", "add", "--file", "b.go", "--line", "6")
+				h.must("", "step", "show", "2")
+				noteID := h.review().Comments[0].NoteID
+
+				empty := ""
+				ed := &fakeEditor{write: &empty, save: false}
+				h.runner = ed
+
+				h.must("", "comment", "edit", "--note", noteID)
+				require.Equal(t, []string{"block-1"}, ed.closed)
+				require.Equal(t, layout == "float", ed.floated)
+				r := h.review()
+				require.Len(t, r.Comments, 1)
+				require.Equal(t, "needs a test", r.Comments[0].Body)
+				require.False(t, r.Comments[0].Approved)
+				require.Equal(t, []string{"needs a test"}, h.viewer.bodies())
+			})
+
+			t.Run("promoting a concern", func(t *testing.T) {
+				h := setup(t)
+				h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--note", "six is unchecked")
+				h.must("", "step", "show", "2")
+				noteID := h.review().Concerns[0].NoteID
+
+				ed := &fakeEditor{save: false}
+				h.runner = ed
+
+				h.must("", "comment", "edit", "--note", noteID)
+				require.Equal(t, []string{"block-1"}, ed.closed)
+				require.Empty(t, h.review().Comments)
+				require.Len(t, h.review().Concerns, 1)
+			})
+
+			t.Run("adding a new comment", func(t *testing.T) {
+				h := setup(t)
+				text := "half written"
+				ed := &fakeEditor{write: &text, save: false}
+				h.runner = ed
+
+				h.must("", "comment", "add", "--edit", "--file", "a.go", "--line", "2")
+				require.Equal(t, []string{"block-1"}, ed.closed)
+				require.Empty(t, h.review().Comments)
+			})
+
+			t.Run("editing the summary", func(t *testing.T) {
+				h := setup(t)
+				h.must("Mostly good.", "summary", "set")
+				empty := ""
+				ed := &fakeEditor{write: &empty, save: false}
+				h.runner = ed
+
+				h.must("", "summary", "edit")
+				require.Equal(t, []string{"block-1"}, ed.closed)
+				require.Equal(t, "Mostly good.", h.review().Summary)
+			})
+		})
+	}
+}
+
+func TestEditorSaveUpdatesCommentAndOpenErrorCleansUpDraft(t *testing.T) {
+	t.Run("clean exit saves and approves", func(t *testing.T) {
+		h := newHarness(t)
+		h.must(plan, "plan", "set")
+		h.must("needs a test", "comment", "add", "--file", "b.go", "--line", "6")
+		h.must("", "step", "show", "2")
+
+		updated := "updated text\n\n<!-- prguide: everything from this line down is ignored.\nhelp\n-->\n"
+		ed := &fakeEditor{write: &updated, save: true}
+		h.runner = ed
+
+		out := h.must("", "comment", "edit", "c1")
+		require.Contains(t, out, "Saved c1")
+		require.Empty(t, ed.closed)
+		r := h.review()
+		require.Equal(t, "updated text", r.Comments[0].Body)
+		require.True(t, r.Comments[0].Approved)
+		require.Equal(t, []string{"updated text"}, h.viewer.bodies())
+	})
+
+	t.Run("rex open error returns error and removes promoted draft", func(t *testing.T) {
+		h := newHarness(t)
+		h.must(plan, "plan", "set")
+		h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--note", "six is unchecked")
+		h.must("", "step", "show", "2")
+		noteID := h.review().Concerns[0].NoteID
+
+		h.runner = &fakeEditor{openErr: fmt.Errorf("rex is not running")}
+		_, err := h.run("", "comment", "edit", "--note", noteID)
+		require.ErrorContains(t, err, "rex is not running")
+		require.Empty(t, h.review().Comments)
+	})
+}
+
+func TestCommentRmDropsByViewerNoteID(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--note", "six is unchecked")
+	h.must("needs a test", "comment", "add", "--file", "b.go", "--line", "6")
+	h.must("", "step", "show", "2")
+	noteID := h.review().Comments[0].NoteID
+
+	out := h.must("", "comment", "rm", noteID)
+	require.Contains(t, out, "Dropped c2")
+	require.Empty(t, h.review().Comments)
+	require.Len(t, h.review().Concerns, 1)
+	require.Equal(t, []string{"six is unchecked"}, h.viewer.bodies())
 }
