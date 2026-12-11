@@ -171,6 +171,22 @@ func (s Session) Selection(ctx context.Context) (Selection, bool) {
 	return Selection{Path: at.SelectedFile.Path, Old: at.SelectedHunk.OldRange, New: at.SelectedHunk.NewRange}, true
 }
 
+// Navigate moves the Hunk window to line on side of path.
+func (s Session) Navigate(ctx context.Context, path string, side diff.Side, line int) error {
+	lineFlag := "--new-line"
+	if side == diff.Old {
+		lineFlag = "--old-line"
+	}
+	id := s.current(ctx)
+	if id == "" {
+		return errNoSession
+	}
+	if _, err := s.session(ctx, "navigate", id, "--file", path, lineFlag, strconv.Itoa(line), "--json"); err != nil {
+		return fmt.Errorf("moving Hunk to %s:%d: %w", path, line, err)
+	}
+	return nil
+}
+
 // PutNote adds a note and returns the ID Hunk gave it.
 func (s Session) PutNote(ctx context.Context, n Note) (string, error) {
 	lineFlag := "--new-line"

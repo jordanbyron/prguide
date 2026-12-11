@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -293,4 +294,67 @@ func (a *App) stepCommand() *cobra.Command {
 	cmd := &cobra.Command{Use: "step", Short: "Move between the steps of the walkthrough"}
 	cmd.AddCommand(show)
 	return cmd
+}
+
+func (a *App) showCommand() *cobra.Command {
+	var side string
+	cmd := &cobra.Command{
+		Use:   "show <path:line>",
+		Short: "Scroll the viewer to a specific file and line",
+		Long: `Scroll the viewer to a specific file and line.
+
+Bring a line into sight while answering a question in chat. Pass --side old
+for a line on the old side of the diff.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			path, line, err := parseLocation(args[0])
+			if err != nil {
+				return err
+			}
+			parsedSide, err := diff.ParseSide(side)
+			if err != nil {
+				return err
+			}
+			s, err := a.open(ctx)
+			if err != nil {
+				return err
+			}
+			files, err := s.files()
+			if err != nil {
+				return err
+			}
+			file, ok := diff.Find(files, path)
+			if !ok {
+				return fmt.Errorf("%s is not in the diff", path)
+			}
+			if file.Binary {
+				return fmt.Errorf("%s is a binary file", file.Path)
+			}
+			if err := s.viewer.Navigate(ctx, file.Path, parsedSide, line); err != nil {
+				if r, loadErr := s.store.Load(); loadErr == nil && r.Phase == review.Walkthrough && r.Current > 0 {
+					if step := r.StepAt(files, file.Path, parsedSide, line); step > 0 && step != r.Current {
+						return fmt.Errorf("%w (that line is in step %d; move there with `prguide step show %d`)", err, step, step)
+					}
+				}
+				return err
+			}
+			write(a.Stdout, "Showing %s.\n", where(file.Path, parsedSide, line))
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&side, "side", "new", "new for the changed file, old for a removed line")
+	return cmd
+}
+
+func parseLocation(arg string) (string, int, error) {
+	i := strings.LastIndex(arg, ":")
+	if i <= 0 || i == len(arg)-1 {
+		return "", 0, fmt.Errorf("%q is not path:line", arg)
+	}
+	line, err := strconv.Atoi(arg[i+1:])
+	if err != nil || line < 1 {
+		return "", 0, fmt.Errorf("%q is not path:line", arg)
+	}
+	return arg[:i], line, nil
 }

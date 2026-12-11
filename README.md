@@ -81,7 +81,9 @@ Close the tab whenever you like. `prguide start <pr>` again picks the review up 
 | `ctrl+e` | Edit the comment under the cursor, or write a new one |
 | `Y` | Approve the comment under the cursor, or hold it back |
 | `-` | Drop the comment under the cursor |
-| `A` | Summon or dismiss the guide, to ask it something |
+| `A` | Summon or dismiss the guide, or focus it in a split layout |
+| `@` | Focus the guide with the current `path:line` typed, to ask about it |
+| `C` | Focus the guide with `Draft a comment on path:line:` typed |
 | `o` | Open the pull request on GitHub, or the review once it is posted |
 | `Z` | Show the step's files whole, or go back to the step's changes |
 | `x` | Show or fold the step's nits |
@@ -89,9 +91,9 @@ Close the tab whenever you like. `prguide start <pr>` again picks the review up 
 | `W` | Wrap up, then post |
 | `P` | Show or hide the guide pane |
 
-These sit beside the keys Hunk already has, so one habit covers both. Hunk moves by hunk with `[` and `]`, by comment with `{` and `}`, and by file with `,` and `.`, so steps are the same keys shifted, `<` and `>`. Hunk's `e` opens the file in your editor and `ctrl+e` opens the comment. Hunk's `a` toggles agent notes and `A` calls the agent. Hunk's `z` shows unchanged lines and `Z` shows whole files. `o` opens the pull request, as it does in agent-inbox. Once the review is posted, `o` opens the posted review instead and the guide pane offers only that and `q` to quit. Everything else is Hunk's own: `c` writes a note, which becomes a comment, `/` searches, and `?` lists every key.
+These sit beside the keys Hunk already has, so one habit covers both. Hunk moves by hunk with `[` and `]`, by comment with `{` and `}`, and by file with `,` and `.`, so steps are the same keys shifted, `<` and `>`. Hunk's `e` opens the file in your editor and `ctrl+e` opens the comment. Hunk's `a` toggles agent notes and `A` calls the agent. Hunk's `c` writes a note, which becomes a comment, and `C` asks the guide to draft a comment on that line. `@` starts a question to the guide with the current `path:line` already typed. Hunk's `z` shows unchanged lines and `Z` shows whole files. `o` opens the pull request, as it does in agent-inbox. Once the review is posted, `o` opens the posted review instead and the guide pane offers only that and `q` to quit. Everything else is Hunk's own: `/` searches and `?` lists every key.
 
-Rebind any of them in Hunk's own `[keybindings]` table under the names `prguide.next`, `prguide.previous`, `prguide.overview`, `prguide.editComment`, `prguide.approve`, `prguide.dropComment`, `prguide.chat`, `prguide.openPR`, `prguide.wholeFiles`, `prguide.nits`, `prguide.editSummary`, `prguide.wrapUp` and `prguide.togglePane`.
+Rebind any of them in Hunk's own `[keybindings]` table under the names `prguide.next`, `prguide.previous`, `prguide.overview`, `prguide.editComment`, `prguide.approve`, `prguide.dropComment`, `prguide.chat`, `prguide.askHere`, `prguide.draftHere`, `prguide.openPR`, `prguide.wholeFiles`, `prguide.nits`, `prguide.editSummary`, `prguide.wrapUp` and `prguide.togglePane`.
 
 ## Two agents
 
@@ -228,4 +230,4 @@ The Go program owns the state and every rule. It puts any change the guide left 
 
 Agents do the judgment and talk to the program through the CLI. `prguide context` tells an agent where to start, and every command ends by saying what comes next, so any agent that can run shell commands can play either role.
 
-Hunk is the first viewer and the only one so far. Its part is small. A bundled extension, `internal/hunk/extension`, reads `review.json`, draws the guide pane, narrows the diff to the current step and turns key presses into `prguide` commands. The Go side mirrors comments into Hunk as notes. A different viewer would implement the five-method `Viewer` interface in `internal/cli` and a launch command.
+Hunk is the first viewer and the only one so far. Its part is small. A bundled extension, `internal/hunk/extension`, reads `review.json`, draws the guide pane, narrows the diff to the current step and turns key presses into `prguide` commands. The Go side mirrors comments into Hunk as notes. A different viewer would implement the six-method `Viewer` interface in `internal/cli` and a launch command.

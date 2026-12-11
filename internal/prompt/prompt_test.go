@@ -47,6 +47,7 @@ func TestTheGuideIsToldAboutASeparateReviewer(t *testing.T) {
 	alone, err := prompt.Library{}.Render("guide", data{})
 	require.NoError(t, err)
 	require.Contains(t, alone, "file each one as a concern")
+	require.Contains(t, alone, "prguide show PATH:LINE")
 
 	paired, err := prompt.Library{}.Render("guide", data{Reviewer: "codex"})
 	require.NoError(t, err)

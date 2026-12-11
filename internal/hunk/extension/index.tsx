@@ -447,11 +447,12 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: Ext
       add(`${hunkKey("hunk.app.quit")} quit prguide`, theme.muted);
     } else {
       add(`${key("previous")} back   ${key("next")} next   ${key("overview")} overview`, theme.muted);
-      add(`${key("chat")} ask the guide   ${key("openPR")} open on GitHub`, theme.muted);
+      add(`${key("chat")} guide   ${key("askHere")} ask here   ${key("draftHere")} draft here`, theme.muted);
       add(`${hunkKey("hunk.review.previousNote")} ${hunkKey("hunk.review.nextNote")} previous or next comment`, theme.muted);
       add(`${key("editComment")} edit or add a comment`, theme.muted);
       add(`${key("approve")} approve a comment, or hold it back`, theme.muted);
       add(`${key("dropComment")} drop a comment`, theme.muted);
+      add(`${key("openPR")} open on GitHub`, theme.muted);
       add("z more of the file around a change", theme.muted);
       if (phase === "wrapup") add(`${key("editSummary")} edit the summary`, theme.muted);
       add(`${key("wrapUp")} ${phase === "wrapup" ? "post the review" : "wrap up"}`, theme.muted);
@@ -682,6 +683,31 @@ export default function registerGuide(hunk: HunkExtensionAPI) {
 
   hunk.registerCommand({ id: "chat", title: "Summon or dismiss the guide", key: "A" }, (ctx) => {
     void runAndReport(ctx, ["chat"]);
+  });
+
+  hunk.registerCommand({ id: "draftHere", title: "Ask the guide to draft a comment on this line", key: "C" }, (ctx) => {
+    const { file, currentLine } = ctx.selection;
+    if (!file || !currentLine) {
+      ctx.notify("Move to a line first", "warning");
+      return;
+    }
+    void runAndReport(ctx, [
+      "chat", "show", "--draft",
+      "--file", file.path, "--line", String(currentLine.line), "--side", currentLine.side,
+    ]);
+  });
+
+  hunk.registerCommand({ id: "askHere", title: "Ask the guide about this line", key: "@" }, (ctx) => {
+    const { file, currentLine } = ctx.selection;
+    if (!file) {
+      ctx.notify("Move to a file or line first", "warning");
+      return;
+    }
+    const args = ["chat", "show", "--file", file.path];
+    if (currentLine) {
+      args.push("--line", String(currentLine.line), "--side", currentLine.side);
+    }
+    void runAndReport(ctx, args);
   });
 
   hunk.registerCommand({ id: "nits", title: "Show or fold this step's nits", key: "x" }, (ctx) => {

@@ -182,11 +182,29 @@ func Open(ctx context.Context, rex Runner, url string) error {
 	return nil
 }
 
+// Focus moves focus to block, for a pane that sits in the tab's layout rather
+// than a floating layer.
+func Focus(ctx context.Context, rex Runner, block string) error {
+	if _, err := rex.Run(ctx, "", "rex", "focus", "-s", block, block); err != nil {
+		return fmt.Errorf("focusing a Rex pane: %w", err)
+	}
+	return nil
+}
+
+// Type enters text into the program running in block without pressing Return,
+// so the person can finish the line themselves.
+func Type(ctx context.Context, rex Runner, block, text string) error {
+	if _, err := rex.Run(ctx, "", "rex", "send", "-b", block, "--", text); err != nil {
+		return fmt.Errorf("typing into a Rex pane: %w", err)
+	}
+	return nil
+}
+
 // Say types text into the program running in block and presses Return, which
 // is how a key pressed in the viewer reaches the agent in the next pane.
 func Say(ctx context.Context, rex Runner, block, text string) error {
-	if _, err := rex.Run(ctx, "", "rex", "send", "-b", block, "--", text); err != nil {
-		return fmt.Errorf("typing into a Rex pane: %w", err)
+	if err := Type(ctx, rex, block, text); err != nil {
+		return err
 	}
 	if _, err := rex.Run(ctx, "", "rex", "send-key", "-b", block, "enter"); err != nil {
 		return fmt.Errorf("typing into a Rex pane: %w", err)

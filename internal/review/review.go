@@ -267,10 +267,10 @@ func (r *Review) SetPlan(plan Plan, files []diff.File) error {
 	r.Nits = false
 	r.Phase = Walkthrough
 	for i, c := range r.Concerns {
-		r.Concerns[i].Step = r.stepAt(files, c.Path, c.Side, c.Line)
+		r.Concerns[i].Step = r.StepAt(files, c.Path, c.Side, c.Line)
 	}
 	for i, c := range r.Comments {
-		r.Comments[i].Step = r.stepAt(files, c.Path, c.Side, c.Line)
+		r.Comments[i].Step = r.StepAt(files, c.Path, c.Side, c.Line)
 	}
 	return nil
 }
@@ -381,7 +381,7 @@ func (r *Review) AddComment(c Comment, files []diff.File) (Comment, error) {
 	}
 	r.LastID++
 	c.ID = fmt.Sprintf("c%d", r.LastID)
-	c.Step = r.stepAt(files, c.Path, c.Side, c.Line)
+	c.Step = r.StepAt(files, c.Path, c.Side, c.Line)
 	c.Approved = c.Author == "user"
 	r.Comments = append(r.Comments, c)
 	return c, nil
@@ -436,7 +436,7 @@ func (r *Review) AddConcern(c Concern, files []diff.File) (Concern, error) {
 	}
 	r.LastID++
 	c.ID = fmt.Sprintf("k%d", r.LastID)
-	c.Step = r.stepAt(files, c.Path, c.Side, c.Line)
+	c.Step = r.StepAt(files, c.Path, c.Side, c.Line)
 	r.Concerns = append(r.Concerns, c)
 	return c, nil
 }
@@ -452,7 +452,9 @@ func (r *Review) RemoveConcern(id string) (Concern, error) {
 	return Concern{}, fmt.Errorf("no concern %s", id)
 }
 
-func (r *Review) stepAt(files []diff.File, path string, side diff.Side, line int) int {
+// StepAt returns the 1-based step number covering line on side of path, or 0
+// when no step claims it.
+func (r *Review) StepAt(files []diff.File, path string, side diff.Side, line int) int {
 	file, _ := diff.Find(files, path)
 	hunk := file.HunkAt(side, line)
 	for i, s := range r.Steps {
