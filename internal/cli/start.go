@@ -481,14 +481,18 @@ func (a *App) launch(ctx context.Context, s *session, r *review.Review, viewerPa
 			return opened, err
 		}
 	}
-	agentEnv := map[string]string{"PRGUIDE_AGENT": "1"}
-	maps.Copy(agentEnv, env)
 	agentPane := func(role, harness, promptName string) (rex.Pane, error) {
 		brief, err := s.render(promptName, r)
 		if err != nil {
 			return rex.Pane{}, err
 		}
-		return rex.Pane{Label: role, Dir: s.folder.Worktree(), Env: agentEnv, Command: s.cfg.Command(harness, brief)}, nil
+		paneEnv := map[string]string{
+			"PRGUIDE_AGENT":   "1",
+			"PRGUIDE_ROLE":    promptName,
+			"PRGUIDE_HARNESS": harness,
+		}
+		maps.Copy(paneEnv, env)
+		return rex.Pane{Label: role, Dir: s.folder.Worktree(), Env: paneEnv, Command: s.cfg.Command(harness, brief)}, nil
 	}
 	layout := s.cfg.Layout
 	anchor := opened.Viewer

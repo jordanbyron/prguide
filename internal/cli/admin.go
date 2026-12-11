@@ -277,6 +277,9 @@ func (a *App) statusCommand() *cobra.Command {
 			if r.Reviewer.Harness != "" {
 				write(a.Stdout, "reviewer: %s (done: %t)\n", r.Reviewer.Harness, r.Reviewer.Done)
 			}
+			if refusals, err := s.store.Refusals(); err == nil && len(refusals) > 0 {
+				write(a.Stdout, "refusals: %d\n", len(refusals))
+			}
 			if len(r.Steps) == 0 {
 				return nil
 			}
