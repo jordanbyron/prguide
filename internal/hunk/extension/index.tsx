@@ -343,7 +343,8 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: Ext
       add("");
       add(`${title} (${listed.length})`, theme.accent);
       for (const comment of listed) {
-        const all = wrap(`${comment.id} ${where(comment)} ${comment.body}`, text - 2);
+        const body = walking ? stripLeadingAlert(comment.body) : comment.body;
+        const all = wrap(`${comment.id} ${where(comment)} ${body}`, text - 2);
         const lines = walking ? all.slice(0, 4) : all;
         lines.forEach((line, i) =>
           add((i === 0 ? `${mark} ` : "  ") + line, i === 0 ? theme.text : theme.muted, () => reveal(comment)),
@@ -427,6 +428,78 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: Ext
   );
 }
 
+type ReviewNote = NonNullable<ReturnType<ExtensionCommandContext["review"]["snapshot"]>>["notes"][number];
+
+/** Remove a leading GitHub alert block (`> [!NOTE]\n> ...`) when body text follows it. */
+function stripLeadingAlert(text: string): string {
+  const lines = text.split("\n");
+  let i = 0;
+  while (i < lines.length && lines[i].trim() === "") i++;
+  while (i < lines.length && /^>\s*\[![A-Za-z0-9_-]+\](?:\s|$)/i.test(lines[i].trim())) {
+    let end = i + 1;
+    while (end < lines.length && lines[end].trim().startsWith(">")) end++;
+    while (end < lines.length && lines[end].trim() === "") end++;
+    if (end >= lines.length) break;
+    i = end;
+  }
+  return lines.slice(i).join("\n");
+}
+
+/** One-line preview of a note body, skipping GitHub alert headers and Markdown markers. */
+function notePreview(text: string): string {
+  const parts: string[] = [];
+  for (const raw of stripLeadingAlert(text).split("\n")) {
+    let line = raw.trim().replace(/^(?:>\s*)+/, "");
+    if (!line || /^`{3,}|^~{3,}/.test(line) || /^[-*_]{3,}$/.test(line)) continue;
+    line = line.replace(/^\[![A-Za-z0-9_-]+\]\s*/i, "");
+    line = line.replace(/^#{1,6}\s+/, "");
+    line = line.replace(/^[-*+]\s+/, "");
+    line = line.replace(/\s+/g, " ").trim();
+    if (line) parts.push(line);
+  }
+  return parts.join(" ") || firstLine(text.trim());
+}
+
+function truncate(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+function noteRange(note: ReviewNote): { side: "old" | "new"; start: number; end: number } | null {
+  if (note.anchor.newRange) return { side: "new", start: note.anchor.newRange[0], end: note.anchor.newRange[1] };
+  if (note.anchor.oldRange) return { side: "old", start: note.anchor.oldRange[0], end: note.anchor.oldRange[1] };
+  return null;
+}
+
+function formatLine(side: "old" | "new", start: number, end: number): string {
+  const lines = start < end ? `L${start}-${end}` : `L${end}`;
+  return side === "old" ? `${lines} old` : lines;
+}
+
+function noteLabel(note: ReviewNote, review: Review | null, index: number): string {
+  const comment = review?.comments.find((c) => c.noteId === note.id);
+  const concern = review?.concerns.find((k) => k.noteId === note.id);
+  const range = noteRange(note);
+  const line = range
+    ? formatLine(range.side, range.start, range.end)
+    : comment
+      ? formatLine(comment.side === "LEFT" ? "old" : "new", comment.line, comment.line)
+      : concern
+        ? formatLine(concern.side === "LEFT" ? "old" : "new", concern.line, concern.line)
+        : "";
+  let prefix: string;
+  if (comment) {
+    const status = comment.approved ? "approved" : "pending";
+    prefix = `${comment.id} (${[line, status].filter(Boolean).join(", ")})`;
+  } else if (concern) {
+    prefix = `${concern.id} (${[line, concern.kind || "concern"].filter(Boolean).join(", ")})`;
+  } else {
+    prefix = line ? `${index + 1}. (${line})` : `${index + 1}.`;
+  }
+  const preview = notePreview(comment?.body ?? concern?.note ?? note.summary);
+  return truncate(`${prefix} ${preview}`, 66);
+}
+
 /** The note the reviewer is pointing at: on the current line, or in the current hunk when no line is selected. */
 async function noteAtSelection(ctx: ExtensionCommandContext, wanted: (noteId: string) => boolean = () => true) {
   const { file, hunkIndex, currentLine } = ctx.selection;
@@ -442,9 +515,14 @@ async function noteAtSelection(ctx: ExtensionCommandContext, wanted: (noteId: st
   });
   const candidates = currentLine ? onLine : inFile.filter((n) => n.anchor.ownerHunkIndex === hunkIndex);
   if (candidates.length <= 1) return candidates[0] ?? null;
-  const labels = candidates.map((n, i) => `${i + 1}. ${firstLine(n.summary).slice(0, 60)}`);
+  const ordered = [...candidates].sort((a, b) => {
+    const ra = noteRange(a);
+    const rb = noteRange(b);
+    return (ra?.start ?? 0) - (rb?.start ?? 0) || (ra?.end ?? 0) - (rb?.end ?? 0);
+  });
+  const labels = ordered.map((n, i) => noteLabel(n, snapshot.review, i));
   const picked = await ctx.dialogs.select({ title: "Which comment?", options: labels });
-  return picked === null ? undefined : candidates[labels.indexOf(picked)];
+  return picked === null ? undefined : ordered[labels.indexOf(picked)];
 }
 
 export default function registerGuide(hunk: HunkExtensionAPI) {
