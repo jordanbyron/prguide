@@ -3,6 +3,7 @@ package pull_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -14,14 +15,22 @@ import (
 )
 
 type fakeGH struct {
-	out   string
-	outs  []string
-	args  []string
-	calls [][]string
-	stdin []byte
+	out       string
+	outs      []string
+	viewer    string
+	viewerErr error
+	args      []string
+	calls     [][]string
+	stdin     []byte
 }
 
 func (f *fakeGH) Run(_ context.Context, _, _ string, args ...string) ([]byte, error) {
+	if len(args) > 1 && args[0] == "api" && args[1] == "user" {
+		if f.viewerErr != nil {
+			return nil, f.viewerErr
+		}
+		return []byte(f.viewer), nil
+	}
 	f.args = args
 	f.calls = append(f.calls, args)
 	if len(f.outs) > 0 {
@@ -38,14 +47,24 @@ func (f *fakeGH) RunInput(_ context.Context, _ string, stdin []byte, _ string, a
 }
 
 func TestFetch(t *testing.T) {
-	gh := &fakeGH{out: `{"number":42,"title":"Add a thing","body":"b","url":"https://github.com/acme/widgets/pull/42",
-		"baseRefName":"main","headRefName":"thing","headRefOid":"abc123","author":{"login":"sam"}}`}
+	gh := &fakeGH{
+		out: `{"number":42,"title":"Add a thing","body":"b","url":"https://github.com/acme/widgets/pull/42",
+		"baseRefName":"main","headRefName":"thing","headRefOid":"abc123","author":{"login":"sam"},
+		"state":"OPEN","isDraft":true}`,
+		viewer: "jordan\n",
+	}
 	pr, err := pull.Fetch(context.Background(), gh, "", "42")
 	require.NoError(t, err)
 	require.Equal(t, review.PullRequest{
-		Repo: "acme/widgets", Number: 42, Title: "Add a thing", Body: "b", Author: "sam",
+		Repo: "acme/widgets", Number: 42, Title: "Add a thing", Body: "b", Author: "sam", Viewer: "jordan",
 		URL: "https://github.com/acme/widgets/pull/42", BaseRef: "main", HeadRef: "thing", HeadSHA: "abc123",
+		State: "OPEN", IsDraft: true,
 	}, pr)
+
+	gh.viewerErr = errors.New("no user scope")
+	pr, err = pull.Fetch(context.Background(), gh, "", "42")
+	require.NoError(t, err)
+	require.Empty(t, pr.Viewer)
 }
 
 func TestStand(t *testing.T) {
@@ -57,10 +76,11 @@ func TestStand(t *testing.T) {
 		{"__typename":"StatusContext","context":"signoff","state":"SUCCESS"},
 		{"__typename":"StatusContext","context":"deploy","state":"PENDING"}],
 		"latestReviews":[{"author":{"login":"ana"},"state":"APPROVED"},{"author":{"login":"bo"},"state":"COMMENTED"}],
-		"mergeStateStatus":"CLEAN"}`}
+		"mergeStateStatus":"CLEAN","state":"MERGED","isDraft":false}`}
 	got, err := pull.Stand(context.Background(), gh, "", review.PullRequest{URL: "https://github.com/acme/widgets/pull/42"})
 	require.NoError(t, err)
 	require.Equal(t, review.Standing{
+		State: "MERGED",
 		Checks: []review.Check{
 			{Name: "test", State: "pass"},
 			{Name: "lint", State: "fail"},
@@ -121,6 +141,97 @@ func TestNewSubmission(t *testing.T) {
 	require.ErrorContains(t, err, "needs a summary")
 	_, err = pull.NewSubmission(empty, "approve", "")
 	require.NoError(t, err)
+}
+
+func TestNewSubmissionFoldsOffDiffCommentsIntoBody(t *testing.T) {
+	r := reviewed()
+	r.Comments = append(r.Comments,
+		review.Comment{ID: "c4", Path: "a.go", Line: 7, Side: diff.New, Body: "Check this helper.", Approved: true, OffDiff: true},
+		review.Comment{ID: "c5", Path: "b.go", StartLine: 10, Line: 12, Side: diff.Old, Body: "Was this dropped on purpose?", Approved: true, OffDiff: true},
+		review.Comment{ID: "c6", Path: "b.go", Line: 20, Side: diff.New, Body: "unapproved off-diff", Approved: false, OffDiff: true},
+	)
+
+	sub, err := pull.NewSubmission(r, "comment", "Reviewed with prguide.")
+	require.NoError(t, err)
+	require.Len(t, sub.Comments, 2, "off-diff comments are not sent inline")
+	require.Equal(t,
+		"Looks good.\n\n### Comments outside the diff\n\n**`a.go:7`**\n\nCheck this helper.\n\n**`b.go:10-12`** (old)\n\nWas this dropped on purpose?\n\nReviewed with prguide.",
+		sub.Body,
+	)
+
+	// An approved off-diff comment supplies a body even without a separate summary.
+	onlyOffDiff := &review.Review{
+		PR: review.PullRequest{Repo: "acme/widgets", Number: 42, HeadSHA: "abc123"},
+		Comments: []review.Comment{
+			{ID: "c1", Path: "a.go", Line: 7, Side: diff.New, Body: "Check this helper.", Approved: true, OffDiff: true},
+		},
+	}
+	sub, err = pull.NewSubmission(onlyOffDiff, "comment", "")
+	require.NoError(t, err)
+	require.Empty(t, sub.Comments)
+	require.Equal(t, "### Comments outside the diff\n\n**`a.go:7`**\n\nCheck this helper.", sub.Body)
+}
+
+func TestNewSubmissionRestrictsEventsOnOwnOrClosedPRs(t *testing.T) {
+	cases := []struct {
+		name    string
+		pr      review.PullRequest
+		event   string
+		wantErr string
+	}{
+		{
+			name:    "approve own PR",
+			pr:      review.PullRequest{Author: "sam", Viewer: "sam", Standing: review.Standing{State: "OPEN"}},
+			event:   "approve",
+			wantErr: "you opened this pull request",
+		},
+		{
+			name:    "request changes on own PR",
+			pr:      review.PullRequest{Author: "Sam", Viewer: "sam", Standing: review.Standing{State: "OPEN"}},
+			event:   "request-changes",
+			wantErr: "you opened this pull request",
+		},
+		{
+			name:  "comment on own PR",
+			pr:    review.PullRequest{Author: "sam", Viewer: "sam", Standing: review.Standing{State: "OPEN"}},
+			event: "comment",
+		},
+		{
+			name:    "approve merged PR",
+			pr:      review.PullRequest{Author: "sam", Viewer: "ana", Standing: review.Standing{State: "MERGED"}},
+			event:   "approve",
+			wantErr: "already merged",
+		},
+		{
+			name:    "request changes on closed PR",
+			pr:      review.PullRequest{Author: "sam", Viewer: "ana", Standing: review.Standing{State: "CLOSED"}},
+			event:   "request-changes",
+			wantErr: "closed",
+		},
+		{
+			name:  "comment on merged PR",
+			pr:    review.PullRequest{Author: "sam", Viewer: "ana", Standing: review.Standing{State: "MERGED"}},
+			event: "comment",
+		},
+		{
+			name:  "approve open draft PR by someone else",
+			pr:    review.PullRequest{Author: "sam", Viewer: "ana", Standing: review.Standing{State: "OPEN", IsDraft: true}},
+			event: "approve",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := reviewed()
+			r.PR = tc.pr
+			r.PR.HeadSHA = "abc123"
+			_, err := pull.NewSubmission(r, tc.event, "")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestPost(t *testing.T) {

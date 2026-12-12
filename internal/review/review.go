@@ -58,6 +58,8 @@ type PullRequest struct {
 	HeadSHA string `json:"headSha"`
 	// MergeCommit is set once the pull request is merged.
 	MergeCommit string `json:"mergeCommit,omitempty"`
+	// Viewer is the GitHub login of the person signed into gh.
+	Viewer string `json:"viewer,omitempty"`
 	Standing
 	// Threads are existing GitHub review threads on this pull request. They are
 	// read-only context and are never adopted into Comments or posted.
@@ -90,11 +92,41 @@ func (t Thread) Inline() bool {
 	return !t.Outdated && !t.Resolved && t.Line > 0 && len(t.Comments) > 0
 }
 
-// Standing is where a pull request stands on GitHub as last read: what CI
-// says about the head commit and who has approved it. It changes while a
-// review is under way, so prguide reads it again before showing or posting.
+// Own reports whether the signed-in person opened the pull request.
+func (pr PullRequest) Own() bool {
+	return pr.Viewer != "" && strings.EqualFold(pr.Author, pr.Viewer)
+}
+
+// Closed reports whether the pull request is no longer open. An empty State,
+// as from an older review.json, is treated as open.
+func (pr PullRequest) Closed() bool {
+	return pr.State != "" && pr.State != "OPEN"
+}
+
+// CommentOnlyReason says why GitHub allows only a comment review on this pull
+// request, or "" when approve and request-changes are allowed.
+func (pr PullRequest) CommentOnlyReason() string {
+	switch {
+	case pr.Own():
+		return "you opened this pull request"
+	case pr.State == "MERGED":
+		return "this pull request is already merged"
+	case pr.Closed():
+		return "this pull request is closed"
+	default:
+		return ""
+	}
+}
+
+// Standing is where a pull request stands on GitHub as last read: its state,
+// what CI says about the head commit and who has approved it. It changes while
+// a review is under way, so prguide reads it again before showing or posting.
 type Standing struct {
-	Checks []Check `json:"checks,omitempty"`
+	// State is OPEN, CLOSED or MERGED as GitHub last reported it.
+	State string `json:"state,omitempty"`
+	// IsDraft says the pull request is still a draft.
+	IsDraft bool    `json:"isDraft,omitempty"`
+	Checks  []Check `json:"checks,omitempty"`
 	// ApprovedBy are the people whose latest review approves the pull request.
 	ApprovedBy []string `json:"approvedBy,omitempty"`
 	// Mergeable says GitHub would merge it as it stands, its required reviews
@@ -183,9 +215,12 @@ type Comment struct {
 	Author    string    `json:"author"`
 	// Approved says the person has accepted this text. Only approved comments
 	// are posted; the rest stay behind as drafts.
-	Approved bool   `json:"approved,omitempty"`
-	Step     int    `json:"step,omitempty"`
-	NoteID   string `json:"noteId,omitempty"`
+	Approved bool `json:"approved,omitempty"`
+	// OffDiff says the comment sits outside GitHub's diff hunks, so submission
+	// folds it into the review summary instead of posting it inline.
+	OffDiff bool   `json:"offDiff,omitempty"`
+	Step    int    `json:"step,omitempty"`
+	NoteID  string `json:"noteId,omitempty"`
 	// Origin is the viewer note this comment was adopted from, when the person
 	// wrote it in the viewer. It outlives NoteID so a note is adopted once.
 	Origin string `json:"origin,omitempty"`
@@ -337,27 +372,37 @@ func checkAnchor(files []diff.File, path string, side diff.Side, line int) error
 	return nil
 }
 
-// CheckRange reports why GitHub would refuse a comment on these lines. A
-// start line of 0 means the comment sits on one line. GitHub takes a range
-// only when both ends are in the same hunk.
-func CheckRange(files []diff.File, path string, side diff.Side, startLine, line int) error {
-	if err := checkAnchor(files, path, side, line); err != nil {
-		return err
+// CheckRange checks that path and lines name a valid location in the diff and
+// reports whether the comment sits outside GitHub's diff hunks (off-diff). A
+// start line of 0 means the comment sits on one line. GitHub accepts an inline
+// range only when both ends sit inside the same hunk; anything else on a file
+// in the diff is allowed as off-diff and folded into the review summary.
+func CheckRange(files []diff.File, path string, side diff.Side, startLine, line int) (offDiff bool, err error) {
+	file, ok := diff.Find(files, path)
+	if !ok {
+		return false, fmt.Errorf("%s is not in the diff", path)
+	}
+	if line <= 0 {
+		return false, fmt.Errorf("line %d must be positive", line)
+	}
+	if startLine < 0 {
+		return false, fmt.Errorf("start line %d must be positive", startLine)
+	}
+	if startLine != 0 && startLine >= line {
+		return false, fmt.Errorf("start line %d is not before line %d", startLine, line)
+	}
+	endHunk := file.HunkAt(side, line)
+	if endHunk == 0 {
+		return true, nil
 	}
 	if startLine == 0 {
-		return nil
+		return false, nil
 	}
-	if startLine >= line {
-		return fmt.Errorf("start line %d is not before line %d", startLine, line)
+	startHunk := file.HunkAt(side, startLine)
+	if startHunk == 0 || startHunk != endHunk {
+		return true, nil
 	}
-	if err := checkAnchor(files, path, side, startLine); err != nil {
-		return err
-	}
-	file, _ := diff.Find(files, path)
-	if file.HunkAt(side, startLine) != file.HunkAt(side, line) {
-		return fmt.Errorf("%s:%d-%d spans two hunks; a comment has to sit inside one", path, startLine, line)
-	}
-	return nil
+	return false, nil
 }
 
 func sideName(side diff.Side) string {
@@ -367,8 +412,10 @@ func sideName(side diff.Side) string {
 	return "new"
 }
 
-// AddComment drafts a comment on a line the diff shows and files it under the
-// step that covers that line. One the person wrote is approved as written.
+// AddComment drafts a comment on a file in the diff and files it under the
+// step that covers that line. Comments outside GitHub's diff hunks are kept as
+// off-diff so submission can fold them into the review summary. One the person
+// wrote is approved as written.
 func (r *Review) AddComment(c Comment, files []diff.File) (Comment, error) {
 	if strings.TrimSpace(c.Body) == "" {
 		return Comment{}, fmt.Errorf("the comment has no body")
@@ -376,11 +423,13 @@ func (r *Review) AddComment(c Comment, files []diff.File) (Comment, error) {
 	if c.Side == "" {
 		c.Side = diff.New
 	}
-	if err := CheckRange(files, c.Path, c.Side, c.StartLine, c.Line); err != nil {
+	offDiff, err := CheckRange(files, c.Path, c.Side, c.StartLine, c.Line)
+	if err != nil {
 		return Comment{}, err
 	}
 	r.LastID++
 	c.ID = fmt.Sprintf("c%d", r.LastID)
+	c.OffDiff = offDiff
 	c.Step = r.StepAt(files, c.Path, c.Side, c.Line)
 	c.Approved = c.Author == "user"
 	r.Comments = append(r.Comments, c)
@@ -467,7 +516,50 @@ func (r *Review) StepAt(files []diff.File, path string, side diff.Side, line int
 			}
 		}
 	}
+	if hunk == 0 {
+		if r.Current > 0 && r.Current <= len(r.Steps) && stepHasPath(r.Steps[r.Current-1], path) {
+			return r.Current
+		}
+		return r.nearestStep(path, side, line)
+	}
 	return 0
+}
+
+func stepHasPath(s Step, path string) bool {
+	return slices.ContainsFunc(s.Changes, func(ch Change) bool { return ch.Path == path })
+}
+
+func (r *Review) nearestStep(path string, side diff.Side, line int) int {
+	bestStep, bestDist := 0, -1
+	for i, s := range r.Steps {
+		for _, ch := range s.Changes {
+			if ch.Path != path {
+				continue
+			}
+			if bestStep == 0 {
+				bestStep = i + 1
+			}
+			for _, h := range ch.Hunks {
+				span := h.New
+				if side == diff.Old {
+					span = h.Old
+				}
+				if span[1] == 0 {
+					continue
+				}
+				dist := 0
+				if line < span[0] {
+					dist = span[0] - line
+				} else if line > span[1] {
+					dist = line - span[1]
+				}
+				if bestDist < 0 || dist < bestDist {
+					bestStep, bestDist = i+1, dist
+				}
+			}
+		}
+	}
+	return bestStep
 }
 
 // Comment returns the comment with id, or with that viewer note id.

@@ -466,6 +466,9 @@ func beginReview(store review.Store, pr review.PullRequest, reviewer string, loo
 		return store.Update(func(r *review.Review) error {
 			r.PR.Standing = pr.Standing
 			r.PR.Threads = pr.Threads
+			if pr.Viewer != "" {
+				r.PR.Viewer = pr.Viewer
+			}
 			return nil
 		})
 	}

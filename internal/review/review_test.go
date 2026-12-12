@@ -120,21 +120,99 @@ func TestAddComment(t *testing.T) {
 	require.Equal(t, "c1", c.ID)
 	require.Equal(t, diff.New, c.Side)
 	require.Equal(t, 2, c.Step)
+	require.False(t, c.OffDiff)
 
-	_, err = r.AddComment(review.Comment{Path: "a.go", Line: 7, Body: "x"}, files(t))
-	require.ErrorContains(t, err, "a.go:7 is not a line the diff shows")
-
-	_, err = r.AddComment(review.Comment{Path: "a.go", Line: 2, Body: "  "}, files(t))
-	require.ErrorContains(t, err, "no body")
-
-	_, err = r.AddComment(review.Comment{Path: "a.go", Line: 2, StartLine: 3, Body: "x"}, files(t))
-	require.ErrorContains(t, err, "start line 3 is not before line 2")
-
-	_, err = r.AddComment(review.Comment{Path: "a.go", Line: 12, StartLine: 2, Body: "x"}, files(t))
-	require.ErrorContains(t, err, "a.go:2-12 spans two hunks")
-
-	_, err = r.AddComment(review.Comment{Path: "a.go", Line: 13, StartLine: 11, Body: "x"}, files(t))
+	off, err := r.AddComment(review.Comment{Path: "a.go", Line: 7, Body: "outside hunks"}, files(t))
 	require.NoError(t, err)
+	require.True(t, off.OffDiff)
+	require.Equal(t, 1, off.Step, "nearest hunk is hunk 1 in step 1")
+
+	span, err := r.AddComment(review.Comment{Path: "a.go", Line: 12, StartLine: 2, Body: "across hunks"}, files(t))
+	require.NoError(t, err)
+	require.True(t, span.OffDiff)
+	require.Equal(t, 2, span.Step)
+
+	inHunk, err := r.AddComment(review.Comment{Path: "a.go", Line: 13, StartLine: 11, Body: "within hunk 2"}, files(t))
+	require.NoError(t, err)
+	require.False(t, inHunk.OffDiff)
+
+	for _, tc := range []struct {
+		name    string
+		comment review.Comment
+		wantErr string
+	}{
+		{"empty body", review.Comment{Path: "a.go", Line: 2, Body: "  "}, "no body"},
+		{"file not in diff", review.Comment{Path: "missing.go", Line: 2, Body: "x"}, "missing.go is not in the diff"},
+		{"non-positive line", review.Comment{Path: "a.go", Line: 0, Body: "x"}, "line 0 must be positive"},
+		{"negative start line", review.Comment{Path: "a.go", Line: 2, StartLine: -1, Body: "x"}, "start line -1 must be positive"},
+		{"start not before line", review.Comment{Path: "a.go", Line: 2, StartLine: 3, Body: "x"}, "start line 3 is not before line 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := r.AddComment(tc.comment, files(t))
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestOffDiffCommentUsesCurrentStepWhenOnThatFile(t *testing.T) {
+	r := planned(t)
+	require.NoError(t, r.Go("1"))
+
+	// Line 9 is closer to hunk 2 (lines 11-13) than hunk 1 (lines 1-3),
+	// but the person is on step 1 viewing a.go whole.
+	c, err := r.AddComment(review.Comment{Path: "a.go", Line: 9, Body: "spotted while expanded", Author: "user"}, files(t))
+	require.NoError(t, err)
+	require.True(t, c.OffDiff)
+	require.True(t, c.Approved)
+	require.Equal(t, 1, c.Step)
+}
+
+func TestPullRequestCommentOnlyReason(t *testing.T) {
+	cases := []struct {
+		name       string
+		pr         review.PullRequest
+		own        bool
+		closed     bool
+		wantReason string
+	}{
+		{
+			name: "open PR by someone else",
+			pr:   review.PullRequest{Author: "sam", Viewer: "jordan", Standing: review.Standing{State: "OPEN"}},
+		},
+		{
+			name: "legacy review without state or viewer",
+			pr:   review.PullRequest{Author: "sam"},
+		},
+		{
+			name: "open draft PR by someone else",
+			pr:   review.PullRequest{Author: "sam", Viewer: "jordan", Standing: review.Standing{State: "OPEN", IsDraft: true}},
+		},
+		{
+			name:       "own PR matched case-insensitively",
+			pr:         review.PullRequest{Author: "Jordan", Viewer: "jordan", Standing: review.Standing{State: "OPEN"}},
+			own:        true,
+			wantReason: "you opened this pull request",
+		},
+		{
+			name:       "merged PR",
+			pr:         review.PullRequest{Author: "sam", Viewer: "jordan", Standing: review.Standing{State: "MERGED"}},
+			closed:     true,
+			wantReason: "this pull request is already merged",
+		},
+		{
+			name:       "closed PR",
+			pr:         review.PullRequest{Author: "sam", Viewer: "jordan", Standing: review.Standing{State: "CLOSED"}},
+			closed:     true,
+			wantReason: "this pull request is closed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.own, tc.pr.Own())
+			require.Equal(t, tc.closed, tc.pr.Closed())
+			require.Equal(t, tc.wantReason, tc.pr.CommentOnlyReason())
+		})
+	}
 }
 
 func TestConcernsFiledBeforeThePlanFindTheirStep(t *testing.T) {

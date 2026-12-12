@@ -49,8 +49,8 @@ func TestAgentRefusalsAreLogged(t *testing.T) {
 	// Missing role/harness env vars are omitted cleanly from the JSONL entry.
 	delete(h.env, "PRGUIDE_ROLE")
 	delete(h.env, "PRGUIDE_HARNESS")
-	_, err = h.run("x", "comment", "add", "--file", "b.go", "--line", "40")
-	require.ErrorContains(t, err, "b.go:40 is not a line the diff shows")
+	_, err = h.run("x", "comment", "add", "--file", "missing.go", "--line", "40")
+	require.ErrorContains(t, err, "missing.go is not in the diff")
 
 	raw, err := os.ReadFile(logPath)
 	require.NoError(t, err)
@@ -99,7 +99,7 @@ func TestHumanAndViewerErrorsAreNotLogged(t *testing.T) {
 	}{
 		{
 			name: "human with PRGUIDE_AGENT unset",
-			args: []string{"comment", "add", "--file", "b.go", "--line", "40"},
+			args: []string{"comment", "add", "--file", "missing.go", "--line", "40"},
 		},
 		{
 			name: "viewer with PRGUIDE_VIEWER=1",
@@ -158,8 +158,8 @@ func TestRefusalLoggingNeverMasksErrors(t *testing.T) {
 		require.NoError(t, os.Mkdir(filepath.Join(h.dir, review.RefusalsFile), 0o755))
 
 		h.env["PRGUIDE_AGENT"] = "1"
-		out, err := h.run("x", "comment", "add", "--file", "b.go", "--line", "40")
-		require.ErrorContains(t, err, "b.go:40 is not a line the diff shows")
+		out, err := h.run("x", "comment", "add", "--file", "missing.go", "--line", "40")
+		require.ErrorContains(t, err, "missing.go is not in the diff")
 		require.Empty(t, out)
 	})
 }

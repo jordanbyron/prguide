@@ -12,14 +12,16 @@ import (
 
 type data struct {
 	PR struct {
-		Number        int
-		Title, Author string
+		Number                       int
+		Title, Author, Viewer, State string
+		IsDraft                      bool
 	}
-	Reviewer string
-	Diff     string
-	Lenses   []string
-	Depth    string
-	Looking  string
+	SelfReview bool
+	Reviewer   string
+	Diff       string
+	Lenses     []string
+	Depth      string
+	Looking    string
 }
 
 func TestAPersonCanAddALens(t *testing.T) {
@@ -52,6 +54,30 @@ func TestTheGuideIsToldAboutASeparateReviewer(t *testing.T) {
 	paired, err := prompt.Library{}.Render("guide", data{Reviewer: "codex"})
 	require.NoError(t, err)
 	require.Contains(t, paired, "codex is reviewing the code in another pane")
+}
+
+func TestWrapupAdaptsToSelfReviewAndClosedPRs(t *testing.T) {
+	var self data
+	self.PR.Author, self.PR.Viewer, self.PR.State = "jordan", "jordan", "OPEN"
+	self.SelfReview = true
+	got, err := prompt.Library{}.Render("wrapup", self)
+	require.NoError(t, err)
+	require.Contains(t, got, "This is a self-review: jordan opened this pull request.")
+	require.Contains(t, got, "Do not thank the author")
+	require.Contains(t, got, "only allows a comment review")
+
+	var merged data
+	merged.PR.Author, merged.PR.Viewer, merged.PR.State = "sam", "jordan", "MERGED"
+	got, err = prompt.Library{}.Render("wrapup", merged)
+	require.NoError(t, err)
+	require.Contains(t, got, "This pull request is MERGED, so GitHub only allows a comment review.")
+	require.NotContains(t, got, "self-review")
+
+	var open data
+	open.PR.Author, open.PR.Viewer, open.PR.State = "sam", "jordan", "OPEN"
+	got, err = prompt.Library{}.Render("wrapup", open)
+	require.NoError(t, err)
+	require.Contains(t, got, "Do not say whether the pull request is approved.")
 }
 
 func TestTheFirstFolderWithAPromptWins(t *testing.T) {

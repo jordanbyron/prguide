@@ -189,11 +189,12 @@ func (s *session) files() ([]diff.File, error) {
 
 // promptData is what every prompt template can use.
 type promptData struct {
-	PR       review.PullRequest
-	Reviewer string
-	Worktree string
-	Diff     string
-	Step     int
+	PR         review.PullRequest
+	SelfReview bool
+	Reviewer   string
+	Worktree   string
+	Diff       string
+	Step       int
 	// Lenses and Depth are what the person chose to look for and how hard.
 	// Looking is the text of each chosen lens.
 	Lenses  []string
@@ -203,7 +204,7 @@ type promptData struct {
 
 func (s *session) promptData(r *review.Review) (promptData, error) {
 	data := promptData{
-		PR: r.PR, Reviewer: r.Reviewer.Harness, Worktree: s.folder.Worktree(),
+		PR: r.PR, SelfReview: r.PR.Own(), Reviewer: r.Reviewer.Harness, Worktree: s.folder.Worktree(),
 		Diff: s.folder.Diff(), Step: r.Current, Lenses: r.Lenses, Depth: r.Depth,
 	}
 	// A review saved before there was a choice looks for everything.
