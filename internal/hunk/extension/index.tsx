@@ -85,7 +85,7 @@ interface Review {
   overview: string;
   steps: Step[];
   current: number;
-  concerns: (Anchored & { note: string; kind?: string; severity?: string; source?: string })[];
+  concerns: (Anchored & { note: string; kind?: string; severity?: string; source?: string; dismissed?: string; kept?: boolean })[];
   nits?: boolean;
   comments: (Anchored & { body: string; author: string; approved?: boolean; offDiff?: boolean })[];
   reviewer: { harness?: string; done: boolean };
@@ -541,7 +541,8 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration, selec
     };
 
     const isNit = (c: { severity?: string }) => c.severity === "low" || c.severity === "nit";
-    const stepConcerns = inStep(review.concerns);
+    const isVisibleConcern = (c: { dismissed?: string; kept?: boolean }) => !c.dismissed || Boolean(c.kept);
+    const stepConcerns = inStep(review.concerns).filter(isVisibleConcern);
     const nits = stepConcerns.filter(isNit);
     const concerns = review.nits ? stepConcerns : stepConcerns.filter((c) => !isNit(c));
     if (prep && !shownPrep) {
@@ -619,7 +620,7 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration, selec
       review.steps.forEach((s, i) => {
         const marker = current === i + 1 && isBrowsing(phase) ? "▸" : " ";
         const notes =
-          review.concerns.filter((c) => c.step === i + 1).length +
+          review.concerns.filter((c) => c.step === i + 1 && isVisibleConcern(c)).length +
           review.comments.filter((c) => c.step === i + 1).length;
         const lines = wrap(`${i + 1}. ${s.title}${notes ? ` (${notes})` : ""}`, text - 2);
         lines.forEach((line, n) => add(`${n === 0 ? marker : " "} ${line}`, theme.text, goTo(String(i + 1))));

@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,7 +34,21 @@ func concernLine(c review.Concern) string {
 	if c.Severity != "" {
 		tags = append(tags, c.Severity)
 	}
-	return fmt.Sprintf("%s [%s] %s  %s", c.ID, strings.Join(tags, ", "), where(c.Path, c.Side, c.Line), c.Note)
+	if c.Blocking {
+		tags = append(tags, "blocking")
+	}
+	if c.Dismissed != "" {
+		if c.Kept {
+			tags = append(tags, "kept")
+		} else {
+			tags = append(tags, "dismissed")
+		}
+	}
+	line := fmt.Sprintf("%s [%s] %s  %s", c.ID, strings.Join(tags, ", "), where(c.Path, c.Side, c.Line), c.Note)
+	if c.Dismissed != "" {
+		line += fmt.Sprintf(" (reason: %s)", c.Dismissed)
+	}
+	return line
 }
 
 func kindOf(c review.Concern) string {
@@ -213,6 +229,7 @@ func (a *App) concernCommand() *cobra.Command {
 
 	var file, side, kind, severity, note, source string
 	var line int
+	var blocking bool
 	add := &cobra.Command{
 		Use:   "add",
 		Short: "File a concern on a line of the diff",
@@ -240,7 +257,7 @@ func (a *App) concernCommand() *cobra.Command {
 					source = r.Reviewer.Harness
 				}
 				added, err = r.AddConcern(review.Concern{
-					Path: file, Line: line, Side: parsedSide, Note: text, Kind: kind, Severity: severity, Source: source,
+					Path: file, Line: line, Side: parsedSide, Note: text, Kind: kind, Severity: severity, Blocking: blocking, Source: source,
 				}, files)
 				return err
 			})
@@ -259,6 +276,7 @@ func (a *App) concernCommand() *cobra.Command {
 	add.Flags().StringVar(&severity, "severity", "", "high, medium or low; low is a nit, folded until the person asks")
 	add.Flags().StringVar(&note, "note", "", "what could go wrong (- or omitted reads standard input)")
 	add.Flags().StringVar(&source, "source", "", "who found it (default: the reviewer harness)")
+	add.Flags().BoolVar(&blocking, "blocking", false, "file a high-severity merge blocker outside the chosen lenses")
 	_ = add.MarkFlagRequired("file")
 	_ = add.MarkFlagRequired("line")
 
@@ -286,9 +304,9 @@ func (a *App) concernCommand() *cobra.Command {
 					return err
 				}
 			}
-			if wait && r.Phase == review.Reviewing {
+			if wait && r.Reviewer.Harness != "" && r.Phase == review.Reviewing {
 				if r, err = s.store.Update(func(r *review.Review) error {
-					return r.FinishReviewing()
+					return r.AdvanceFromReviewer()
 				}); err != nil {
 					return err
 				}
@@ -314,44 +332,77 @@ func (a *App) concernCommand() *cobra.Command {
 	list.Flags().BoolVar(&wait, "wait", false, "wait until the reviewer has finished, then say what to do next")
 	list.Flags().BoolVar(&asJSON, "json", false, "print JSON")
 
-	cmd.AddCommand(add, list, &cobra.Command{
-		Use:   "rm <id>",
-		Short: "Drop a concern",
-		Args:  cobra.ExactArgs(1),
+	var dismissReason string
+	var keepNote bool
+	dismiss := &cobra.Command{
+		Use:   "dismiss <id>",
+		Short: "Resolve a concern without drafting a review comment",
+		Long: `Resolve a concern without drafting a review comment.
+
+Records why the concern does not need a comment to the author. By default the
+dismissed concern stays out of the walkthrough; pass --keep to keep it visible
+inline as a note for the person reviewing.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			s, err := a.open(ctx)
+			if err != nil {
+				return err
+			}
+			text, err := a.body(dismissReason, cmd.Flags().Changed("reason"))
+			if err != nil {
+				return err
+			}
+			var updated review.Concern
+			if _, err := s.store.Update(func(r *review.Review) error {
+				updated, err = r.DismissConcern(args[0], text, keepNote)
+				return err
+			}); err != nil {
+				return err
+			}
+			if updated.Hidden() {
+				s.hide(ctx, []string{updated.NoteID})
+			} else {
+				s.showConcern(ctx, updated)
+			}
+			if updated.Kept {
+				write(a.Stdout, "Kept %s as a note (%s)\n", updated.ID, updated.Dismissed)
+			} else {
+				write(a.Stdout, "Dismissed %s (%s)\n", updated.ID, updated.Dismissed)
+			}
+			return nil
+		},
+	}
+	dismiss.Flags().StringVar(&dismissReason, "reason", "", "why this concern does not need a comment (- or omitted reads standard input)")
+	dismiss.Flags().BoolVar(&keepNote, "keep", false, "keep the concern visible inline as a note for the person")
+
+	var manifestFile string
+	done := &cobra.Command{
+		Use:   "done [manifest]",
+		Short: "Finish looking for concerns with a per-file coverage manifest",
+		Long: `Finish looking for concerns with a per-file coverage manifest.
+
+Reads a JSON object from standard input or a file mapping every changed path in
+the diff to either the array of concern IDs filed on it or a short clean note.`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := a.open(cmd.Context())
 			if err != nil {
 				return err
 			}
-			var removed review.Concern
-			if _, err := s.store.Update(func(r *review.Review) error {
-				removed, err = r.RemoveConcern(args[0])
-				return err
-			}); err != nil {
+			files, err := s.files()
+			if err != nil {
 				return err
 			}
-			_ = s.viewer.RemoveNote(cmd.Context(), removed.NoteID)
-			write(a.Stdout, "Dropped %s\n", removed.ID)
-			return nil
-		},
-	}, &cobra.Command{
-		Use:   "done",
-		Short: "Finish looking for concerns and move on to drafting comments",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			s, err := a.open(cmd.Context())
+			coverage, err := a.readCoverage(manifestFile, args)
 			if err != nil {
 				return err
 			}
 			r, err := s.store.Update(func(r *review.Review) error {
 				if r.Reviewer.Harness != "" {
-					if r.Phase == review.Submitted {
-						return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
-					}
-					r.Reviewer.Done = true
-					return nil
+					return r.FinishReviewer(coverage, files)
 				}
-				return r.FinishReviewing()
+				return r.FinishReviewing(coverage, files)
 			})
 			if err != nil {
 				return err
@@ -377,8 +428,71 @@ func (a *App) concernCommand() *cobra.Command {
 			}
 			return nil
 		},
-	})
+	}
+	done.Flags().StringVar(&manifestFile, "file", "", "path to a JSON coverage manifest (- or omitted reads standard input)")
+
+	cmd.AddCommand(add, list, dismiss, &cobra.Command{
+		Use:   "rm <id>",
+		Short: "Drop a concern",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := a.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			var removed review.Concern
+			if _, err := s.store.Update(func(r *review.Review) error {
+				removed, err = r.RemoveConcern(args[0])
+				return err
+			}); err != nil {
+				return err
+			}
+			_ = s.viewer.RemoveNote(cmd.Context(), removed.NoteID)
+			write(a.Stdout, "Dropped %s\n", removed.ID)
+			return nil
+		},
+	}, done)
 	return cmd
+}
+
+func (a *App) readCoverage(fileFlag string, args []string) (review.Coverage, error) {
+	if fileFlag != "" && len(args) > 0 {
+		return nil, errors.New("give the coverage manifest once: either --file or a file argument, not both")
+	}
+	path := fileFlag
+	if path == "" && len(args) == 1 {
+		path = args[0]
+	}
+	var raw []byte
+	var err error
+	if path == "" || path == "-" {
+		if path == "" && a.IsTerminal != nil && a.IsTerminal() {
+			return nil, errors.New("no coverage manifest given: pipe JSON on standard input or pass a file path")
+		}
+		if raw, err = io.ReadAll(a.Stdin); err != nil {
+			return nil, fmt.Errorf("reading the coverage manifest: %w", err)
+		}
+	} else {
+		if raw, err = os.ReadFile(path); err != nil {
+			return nil, fmt.Errorf("reading %s: %w", path, err)
+		}
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, errors.New("no coverage manifest given: pipe JSON on standard input or pass a file path")
+	}
+	var coverage review.Coverage
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&coverage); err != nil {
+		return nil, fmt.Errorf("the coverage manifest is not the JSON prguide expects: %w", err)
+	}
+	if coverage == nil {
+		return nil, errors.New("the coverage manifest must be a JSON object mapping each changed file to concerns or a clean note")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, errors.New("the coverage manifest has trailing data after the JSON object")
+	}
+	return coverage, nil
 }
 
 func (a *App) commentCommand() *cobra.Command {
@@ -422,7 +536,7 @@ func (a *App) commentCommand() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				draft.Path, draft.Line, draft.Side = concern.Path, concern.Line, concern.Side
+				draft.Path, draft.Line, draft.Side, draft.ConcernID = concern.Path, concern.Line, concern.Side, concern.ID
 			case file == "" || line == 0:
 				return errors.New("say where the comment goes: --file and --line, or --from with a concern's id")
 			}
@@ -743,7 +857,7 @@ func (a *App) commentFor(ctx context.Context, s *session, id string) (c review.C
 		var added review.Comment
 		_, err = s.store.Update(func(r *review.Review) (err error) {
 			added, err = r.AddComment(review.Comment{
-				Path: concern.Path, Line: concern.Line, Side: concern.Side, Body: concern.Note, Author: "user",
+				Path: concern.Path, Line: concern.Line, Side: concern.Side, Body: concern.Note, Author: "user", ConcernID: concern.ID,
 			}, files)
 			return err
 		})
