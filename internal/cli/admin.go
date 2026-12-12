@@ -343,6 +343,17 @@ func (a *App) statusCommand() *cobra.Command {
 			if refusals, err := s.store.Refusals(); err == nil && len(refusals) > 0 {
 				write(a.Stdout, "refusals: %d\n", len(refusals))
 			}
+			if settled, total := r.VerificationProgress(); total > 0 {
+				confirmed, refuted := 0, 0
+				for _, c := range r.Concerns {
+					if c.Confirmed() {
+						confirmed++
+					} else if c.Refuted() {
+						refuted++
+					}
+				}
+				write(a.Stdout, "verification: %d/%d settled (%d confirmed, %d refuted)\n", settled, total, confirmed, refuted)
+			}
 			if len(r.Steps) == 0 {
 				return nil
 			}
@@ -350,7 +361,7 @@ func (a *App) statusCommand() *cobra.Command {
 			printStep(a.Stdout, r, r.Current)
 			approved := len(r.Approved())
 			write(a.Stdout, "\n%d steps, %d concerns, %d comments approved to post, %d pending\n",
-				len(r.Steps), len(r.Concerns), approved, len(r.Comments)-approved)
+				len(r.Steps), len(r.ActiveConcerns()), approved, len(r.Comments)-approved)
 			if r.Event != "" {
 				write(a.Stdout, "decision: %s\n", r.Event)
 			}

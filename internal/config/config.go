@@ -31,6 +31,10 @@ type Config struct {
 type Roles struct {
 	Guide    string `toml:"guide"`
 	Reviewer string `toml:"reviewer"`
+	// Verifier names an optional non-interactive harness that checks
+	// candidate concerns in an isolated worktree. Left empty, prguide
+	// prints fixed subagent prompts for the guide to run.
+	Verifier string `toml:"verifier"`
 }
 
 // Review is what a review looks for unless the person says otherwise when
@@ -39,12 +43,33 @@ type Review struct {
 	Lenses []string `toml:"lenses"`
 	Depth  string   `toml:"depth"`
 	Ask    bool     `toml:"ask"`
+	// Verify controls the independent verification phase: "auto" (enabled
+	// at deep depth), "always", or "never".
+	Verify string `toml:"verify"`
+	// VerifyKinds and VerifySeverity select which concerns must be
+	// verified before drafting.
+	VerifyKinds    []string `toml:"verify_kinds"`
+	VerifySeverity []string `toml:"verify_severity"`
+}
+
+// VerifyEnabled reports whether independent verification should run for depth.
+func (r Review) VerifyEnabled(depth string) bool {
+	switch r.Verify {
+	case "always":
+		return true
+	case "never":
+		return false
+	default:
+		return depth == "deep"
+	}
 }
 
 // Harness is how to start one agent program. The argument "{prompt}" is
-// replaced by the role's brief.
+// replaced by the role's brief. Verify is the non-interactive command used
+// when the harness plays the verifier role.
 type Harness struct {
 	Command []string `toml:"command"`
+	Verify  []string `toml:"verify"`
 }
 
 // Layout places the panes beside the viewer; ratios are percentages. A guide
@@ -103,10 +128,23 @@ func Default() Config {
 	return Config{
 		Remote: "origin",
 		Roles:  Roles{Guide: "claude"},
-		Review: Review{Lenses: []string{"bugs", "design", "questions"}, Depth: "standard", Ask: true},
+		Review: Review{
+			Lenses:         []string{"bugs", "design", "questions"},
+			Depth:          "standard",
+			Ask:            true,
+			Verify:         "auto",
+			VerifyKinds:    []string{"bug"},
+			VerifySeverity: []string{"high", "medium"},
+		},
 		Harnesses: map[string]Harness{
-			"claude": {Command: []string{"claude", "--allowedTools", "Bash(prguide:*)", "--", "{prompt}"}},
-			"codex":  {Command: []string{"codex", "{prompt}"}},
+			"claude": {
+				Command: []string{"claude", "--allowedTools", "Bash(prguide:*)", "--", "{prompt}"},
+				Verify:  []string{"claude", "-p", "--allowedTools", "Bash(prguide:*)", "--", "{prompt}"},
+			},
+			"codex": {
+				Command: []string{"codex", "{prompt}"},
+				Verify:  []string{"codex", "exec", "{prompt}"},
+			},
 		},
 		Layout: Layout{
 			Guide: "float", GuideRatio: 30, Float: "right", FloatRatio: 45,
@@ -144,11 +182,32 @@ func (c Config) check() error {
 	if !slices.Contains([]string{"right", "left", "bottom", "top", "center"}, c.Layout.Float) {
 		return fmt.Errorf("layout.float is %q: use right, left, bottom, top or center", c.Layout.Float)
 	}
-	for role, name := range map[string]string{"guide": c.Roles.Guide, "reviewer": c.Roles.Reviewer} {
+	if !slices.Contains([]string{"auto", "always", "never"}, c.Review.Verify) {
+		return fmt.Errorf("review.verify is %q: use auto, always or never", c.Review.Verify)
+	}
+	for _, kind := range c.Review.VerifyKinds {
+		if !slices.Contains([]string{"bug", "design", "question"}, kind) {
+			return fmt.Errorf("review.verify_kinds contains %q: use bug, design or question", kind)
+		}
+	}
+	for _, sev := range c.Review.VerifySeverity {
+		if !slices.Contains([]string{"high", "medium", "low"}, sev) {
+			return fmt.Errorf("review.verify_severity contains %q: use high, medium or low", sev)
+		}
+	}
+	for role, name := range map[string]string{
+		"guide":    c.Roles.Guide,
+		"reviewer": c.Roles.Reviewer,
+		"verifier": c.Roles.Verifier,
+	} {
 		if name == "" || name == "none" {
 			continue
 		}
-		if len(c.Harnesses[name].Command) == 0 {
+		h := c.Harnesses[name]
+		if role == "verifier" && (len(h.Verify) > 0 || len(h.Command) > 0) {
+			continue
+		}
+		if len(h.Command) == 0 {
 			return fmt.Errorf("the %s role names harness %q, which has no [harnesses.%s] command", role, name, name)
 		}
 	}
@@ -159,6 +218,22 @@ func (c Config) check() error {
 func (c Config) Command(harness, prompt string) []string {
 	argv := make([]string, 0, len(c.Harnesses[harness].Command))
 	for _, arg := range c.Harnesses[harness].Command {
+		argv = append(argv, strings.ReplaceAll(arg, "{prompt}", prompt))
+	}
+	return argv
+}
+
+// VerifyCommand returns the argv that runs harness non-interactively to verify
+// one concern. It uses the harness's verify command when set, and falls back
+// to its main command.
+func (c Config) VerifyCommand(harness, prompt string) []string {
+	h := c.Harnesses[harness]
+	tmpl := h.Verify
+	if len(tmpl) == 0 {
+		tmpl = h.Command
+	}
+	argv := make([]string, 0, len(tmpl))
+	for _, arg := range tmpl {
 		argv = append(argv, strings.ReplaceAll(arg, "{prompt}", prompt))
 	}
 	return argv

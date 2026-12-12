@@ -49,6 +49,10 @@ func TestLoadRefusesWhatItCannotUse(t *testing.T) {
 		{name: "an unknown setting", content: "edtior = \"vi\"\n", wantErr: "unknown setting edtior"},
 		{name: "a role with no harness", content: "[roles]\nguide = \"gemini\"\n", wantErr: `harness "gemini"`},
 		{name: "malformed TOML", content: "roles = [", wantErr: "reading"},
+		{name: "bad verify mode", content: "[review]\nverify = \"sometimes\"\n", wantErr: `review.verify is "sometimes"`},
+		{name: "bad verify kind", content: "[review]\nverify_kinds = [\"style\"]\n", wantErr: `review.verify_kinds contains "style"`},
+		{name: "bad verify severity", content: "[review]\nverify_severity = [\"critical\"]\n", wantErr: `review.verify_severity contains "critical"`},
+		{name: "verifier role with no harness", content: "[roles]\nverifier = \"gemini\"\n", wantErr: `harness "gemini"`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -74,4 +78,41 @@ func TestAFloatingPaneKeepsToOneEdge(t *testing.T) {
 
 	layout.Float, layout.FloatRatio = "bottom", 40
 	require.Equal(t, [4]float64{0, 0.6, 1, 0.4}, layout.FloatBounds())
+}
+
+func TestVerificationConfigDefaultsAndOverrides(t *testing.T) {
+	cfg := config.Default()
+	require.Equal(t, "auto", cfg.Review.Verify)
+	require.Equal(t, []string{"bug"}, cfg.Review.VerifyKinds)
+	require.Equal(t, []string{"high", "medium"}, cfg.Review.VerifySeverity)
+	require.False(t, cfg.Review.VerifyEnabled("quick"))
+	require.False(t, cfg.Review.VerifyEnabled("standard"))
+	require.True(t, cfg.Review.VerifyEnabled("deep"))
+	require.Equal(t, []string{"claude", "-p", "--allowedTools", "Bash(prguide:*)", "--", "check k1"}, cfg.VerifyCommand("claude", "check k1"))
+	require.Equal(t, []string{"codex", "exec", "check k1"}, cfg.VerifyCommand("codex", "check k1"))
+
+	path := write(t, `
+[roles]
+verifier = "fast"
+
+[review]
+verify = "always"
+verify_kinds = ["bug", "design"]
+verify_severity = ["high"]
+
+[harnesses.fast]
+verify = ["claude", "-p", "--model", "haiku", "{prompt}"]
+`)
+	loaded, err := config.Load(path)
+	require.NoError(t, err)
+	require.Equal(t, "fast", loaded.Roles.Verifier)
+	require.True(t, loaded.Review.VerifyEnabled("quick"))
+	require.Equal(t, []string{"bug", "design"}, loaded.Review.VerifyKinds)
+	require.Equal(t, []string{"high"}, loaded.Review.VerifySeverity)
+	require.Equal(t, []string{"claude", "-p", "--model", "haiku", "check k1"}, loaded.VerifyCommand("fast", "check k1"))
+
+	neverPath := write(t, "[review]\nverify = \"never\"\n")
+	neverCfg, err := config.Load(neverPath)
+	require.NoError(t, err)
+	require.False(t, neverCfg.Review.VerifyEnabled("deep"))
 }

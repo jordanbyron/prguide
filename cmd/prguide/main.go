@@ -31,6 +31,7 @@ func main() {
 		Run: command.Exec{}, Getenv: os.Getenv, Dir: dir, Home: home, Self: self,
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Foreground: command.Foreground,
+		RunWithEnv: command.RunEnv,
 		// A character device is not enough: /dev/null is one, and an agent's
 		// tool runner often hands that to the commands it starts.
 		IsTerminal: func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },

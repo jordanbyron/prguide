@@ -43,6 +43,34 @@ func (Exec) RunInput(ctx context.Context, dir string, stdin []byte, name string,
 	return stdout.Bytes(), nil
 }
 
+// RunEnv runs argv in dir with env added to the environment and returns its
+// standard output.
+func RunEnv(ctx context.Context, dir string, env map[string]string, argv []string) ([]byte, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("empty command")
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Dir = dir
+	cmd.Env = os.Environ()
+	for k, v := range env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if _, exited := errors.AsType[*exec.ExitError](err); exited {
+			detail := strings.TrimSpace(stderr.String())
+			if detail == "" {
+				detail = strings.TrimSpace(stdout.String())
+			}
+			return stdout.Bytes(), fmt.Errorf("%s %s: %w: %s", argv[0], firstArg(argv[1:]), err, detail)
+		}
+		return nil, fmt.Errorf("running %s: %w", argv[0], err)
+	}
+	return stdout.Bytes(), nil
+}
+
 // Foreground runs argv on this process's own terminal, with env added to the
 // environment, and returns when it exits.
 func Foreground(ctx context.Context, dir string, env map[string]string, argv []string) error {

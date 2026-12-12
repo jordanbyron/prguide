@@ -33,6 +33,15 @@ func TestOf(t *testing.T) {
 	}{
 		{"the guide is planning", review.Review{Phase: review.Planning}, status.Working, "", "Planning the walkthrough"},
 		{"looking for concerns", review.Review{Phase: review.Reviewing, Steps: steps}, status.Working, "", "Looking for concerns"},
+		{"verifying concerns with progress", review.Review{
+			Phase: review.Verifying,
+			Steps: steps,
+			Concerns: []review.Concern{
+				{ID: "k1", Verification: &review.Verification{Status: review.VerdictConfirmed}},
+				{ID: "k2", Verification: &review.Verification{Status: review.VerdictPending}},
+			},
+		}, status.Working, "", "Verifying concerns (1/2 settled)"},
+		{"verifying concerns without candidates", review.Review{Phase: review.Verifying, Steps: steps}, status.Working, "", "Verifying concerns"},
 		{"drafting comments", review.Review{Phase: review.Drafting, Steps: steps}, status.Working, "", "Drafting comments"},
 		{"the person is reading", review.Review{Phase: review.Walkthrough, Steps: steps}, status.Blocked, "question", "Walkthrough ready, 2 steps"},
 		{"the guide is summing up", review.Review{Phase: review.WrapUp}, status.Working, "", "Writing the summary"},

@@ -435,7 +435,7 @@ func TestPhaseTransitions(t *testing.T) {
 	t.Run("prep phases advance in order", func(t *testing.T) {
 		r := &review.Review{Phase: review.Planning}
 		require.True(t, r.Phase.InPrep())
-		require.ErrorContains(t, r.FinishReviewing(cleanCoverage(), files(t)), "no plan yet")
+		require.ErrorContains(t, r.FinishReviewing(cleanCoverage(), files(t), review.VerifyPolicy{}), "no plan yet")
 		require.ErrorContains(t, r.FinishDrafting(), "no plan yet")
 		require.ErrorContains(t, r.StartWrapUp(), "no plan yet")
 
@@ -446,11 +446,11 @@ func TestPhaseTransitions(t *testing.T) {
 		require.True(t, r.Phase.InPrep())
 		require.ErrorContains(t, r.FinishDrafting(), "finish looking for concerns first")
 
-		require.NoError(t, r.FinishReviewing(cleanCoverage(), files(t)))
+		require.NoError(t, r.FinishReviewing(cleanCoverage(), files(t), review.VerifyPolicy{}))
 		require.Equal(t, review.Drafting, r.Phase)
 		require.True(t, r.Phase.InPrep())
 		// Idempotent once already drafting.
-		require.NoError(t, r.FinishReviewing(cleanCoverage(), files(t)))
+		require.NoError(t, r.FinishReviewing(cleanCoverage(), files(t), review.VerifyPolicy{}))
 		require.Equal(t, review.Drafting, r.Phase)
 
 		require.NoError(t, r.FinishDrafting())
@@ -458,7 +458,7 @@ func TestPhaseTransitions(t *testing.T) {
 		require.False(t, r.Phase.InPrep())
 		// Idempotent once already in walkthrough, and FinishReviewing does not regress it.
 		require.NoError(t, r.FinishDrafting())
-		require.NoError(t, r.FinishReviewing(cleanCoverage(), files(t)))
+		require.NoError(t, r.FinishReviewing(cleanCoverage(), files(t), review.VerifyPolicy{}))
 		require.Equal(t, review.Walkthrough, r.Phase)
 
 		require.NoError(t, r.StartWrapUp())
@@ -471,7 +471,7 @@ func TestPhaseTransitions(t *testing.T) {
 			step("all", review.PlanChange{Path: "a.go"}, review.PlanChange{Path: "b.go"}),
 		}}
 		r := planned(t)
-		require.NoError(t, r.FinishReviewing(cleanCoverage(), files(t)))
+		require.NoError(t, r.FinishReviewing(cleanCoverage(), files(t), review.VerifyPolicy{}))
 		require.NoError(t, r.FinishDrafting())
 		require.Equal(t, review.Walkthrough, r.Phase)
 
@@ -484,9 +484,9 @@ func TestPhaseTransitions(t *testing.T) {
 
 		r.Phase, r.ReviewURL = review.Submitted, "https://example.test/review/1"
 		require.ErrorContains(t, r.SetPlan(p, files(t)), "already submitted")
-		require.ErrorContains(t, r.FinishReviewing(cleanCoverage(), files(t)), "already submitted")
+		require.ErrorContains(t, r.FinishReviewing(cleanCoverage(), files(t), review.VerifyPolicy{}), "already submitted")
 		require.ErrorContains(t, r.FinishReviewer(cleanCoverage(), files(t)), "already submitted")
-		require.ErrorContains(t, r.AdvanceFromReviewer(), "already submitted")
+		require.ErrorContains(t, r.AdvanceFromReviewer(review.VerifyPolicy{}), "already submitted")
 		require.ErrorContains(t, r.FinishDrafting(), "already submitted")
 		require.ErrorContains(t, r.StartWrapUp(), "already submitted")
 	})
@@ -574,7 +574,7 @@ func TestCoverageValidation(t *testing.T) {
 			}
 			var cov review.Coverage
 			require.NoError(t, json.Unmarshal([]byte(tc.raw), &cov))
-			err := r.FinishReviewing(cov, files(t))
+			err := r.FinishReviewing(cov, files(t), review.VerifyPolicy{})
 			if len(tc.wantErr) > 0 {
 				for _, want := range tc.wantErr {
 					require.ErrorContains(t, err, want)
@@ -601,7 +601,7 @@ func TestCoverageValidation(t *testing.T) {
 		_, err := r.AddConcern(review.Concern{Path: "b.go", Line: 6, Note: "six"}, files(t))
 		require.NoError(t, err)
 		cov := review.Coverage{"a.go": {Note: "clean"}, "b.go": {Concerns: []string{"k1"}}}
-		require.NoError(t, r.FinishReviewing(cov, files(t)))
+		require.NoError(t, r.FinishReviewing(cov, files(t), review.VerifyPolicy{}))
 		require.NoError(t, store.Create(r))
 
 		loaded, err := store.Load()
@@ -736,7 +736,7 @@ func TestDraftingAccountingAndDismissConcern(t *testing.T) {
 		require.NoError(t, r.FinishReviewing(review.Coverage{
 			"a.go": {Concerns: []string{"k1", "k3"}},
 			"b.go": {Concerns: []string{"k2"}},
-		}, files(t)))
+		}, files(t), review.VerifyPolicy{}))
 
 		err = r.FinishDrafting()
 		require.ErrorContains(t, err, kHigh.ID)
@@ -776,7 +776,7 @@ func TestDraftingAccountingAndDismissConcern(t *testing.T) {
 		r := planned(t)
 		k, err := r.AddConcern(review.Concern{Path: "a.go", Line: 2, Severity: "high", Note: "crash"}, files(t))
 		require.NoError(t, err)
-		require.NoError(t, r.FinishReviewing(review.Coverage{"a.go": {Concerns: []string{k.ID}}, "b.go": {Note: "clean"}}, files(t)))
+		require.NoError(t, r.FinishReviewing(review.Coverage{"a.go": {Concerns: []string{k.ID}}, "b.go": {Note: "clean"}}, files(t), review.VerifyPolicy{}))
 		c, err := r.AddComment(review.Comment{Path: "a.go", Line: 2, Body: "fix", ConcernID: k.ID}, files(t))
 		require.NoError(t, err)
 		_, err = r.RemoveComment(c.ID)
@@ -809,5 +809,109 @@ func TestDraftingAccountingAndDismissConcern(t *testing.T) {
 		r.Phase, r.ReviewURL = review.Submitted, "https://example.test/review/1"
 		_, err = r.DismissConcern(k.ID, "late", false)
 		require.ErrorContains(t, err, "already submitted")
+	})
+}
+
+func TestVerificationPhaseAndVerdicts(t *testing.T) {
+	policy := review.VerifyPolicy{
+		Enabled:    true,
+		Kinds:      []string{"bug"},
+		Severities: []string{"high", "medium"},
+	}
+
+	t.Run("selects matching concerns and advances once all settle", func(t *testing.T) {
+		r := planned(t)
+		k1, err := r.AddConcern(review.Concern{Path: "a.go", Line: 2, Note: "nil deref", Severity: "high"}, files(t))
+		require.NoError(t, err)
+		k2, err := r.AddConcern(review.Concern{Path: "b.go", Line: 6, Note: "race condition", Severity: "medium"}, files(t))
+		require.NoError(t, err)
+		k3, err := r.AddConcern(review.Concern{Path: "a.go", Line: 2, Note: "rename this", Kind: "design", Severity: "high"}, files(t))
+		require.NoError(t, err)
+		k4, err := r.AddConcern(review.Concern{Path: "a.go", Line: 2, Note: "minor bug", Severity: "low"}, files(t))
+		require.NoError(t, err)
+
+		cov := review.Coverage{
+			"a.go": {Concerns: []string{k1.ID, k3.ID, k4.ID}},
+			"b.go": {Concerns: []string{k2.ID}},
+		}
+		require.NoError(t, r.FinishReviewing(cov, files(t), policy))
+		require.Equal(t, review.Verifying, r.Phase)
+		require.True(t, r.Phase.InPrep())
+		require.ErrorContains(t, r.FinishDrafting(), "verify candidate concerns first (0 of 2 settled)")
+
+		// FinishReviewing is a no-op once already verifying.
+		require.NoError(t, r.FinishReviewing(cov, files(t), policy))
+		require.Equal(t, review.Verifying, r.Phase)
+
+		settled, total := r.VerificationProgress()
+		require.Equal(t, 0, settled)
+		require.Equal(t, 2, total)
+		pending := r.PendingVerifications()
+		require.Len(t, pending, 2)
+		require.Equal(t, []string{k1.ID, k2.ID}, []string{pending[0].ID, pending[1].ID})
+
+		// Empty evidence is refused.
+		_, err = r.RecordVerdict(k1.ID, review.VerdictConfirmed, "   ", "claude")
+		require.ErrorContains(t, err, "needs evidence")
+
+		updated, err := r.RecordVerdict(k1.ID, review.VerdictConfirmed, "Checked caller at a.go:1; nil reaches line 2.", "claude")
+		require.NoError(t, err)
+		require.True(t, updated.Confirmed())
+		require.Equal(t, review.Verifying, r.Phase)
+		settled, total = r.VerificationProgress()
+		require.Equal(t, 1, settled)
+		require.Equal(t, 2, total)
+
+		updated, err = r.RecordVerdict(k2.ID, review.VerdictRefuted, "Mutex is held by caller in b.go:1.", "claude")
+		require.NoError(t, err)
+		require.True(t, updated.Refuted())
+		require.Equal(t, review.Drafting, r.Phase)
+
+		// Refuted concern is preserved in Concerns with evidence, hidden from ActiveConcerns, ShowsConcern, and UnaddressedConcerns.
+		require.Len(t, r.Concerns, 4)
+		active := r.ActiveConcerns()
+		require.Len(t, active, 3)
+		for _, c := range active {
+			require.NotEqual(t, k2.ID, c.ID)
+		}
+		for _, c := range r.UnaddressedConcerns() {
+			require.NotEqual(t, k2.ID, c.ID)
+		}
+		require.NoError(t, r.Go("2"))
+		require.False(t, r.ShowsConcern(updated))
+		require.NoError(t, r.Go("1"))
+		c1, err := r.Concern(k1.ID)
+		require.NoError(t, err)
+		require.True(t, r.ShowsConcern(c1))
+	})
+
+	t.Run("skips verifying when no concerns match policy", func(t *testing.T) {
+		r := planned(t)
+		k1, err := r.AddConcern(review.Concern{Path: "a.go", Line: 2, Note: "naming", Kind: "design", Severity: "high"}, files(t))
+		require.NoError(t, err)
+
+		cov := review.Coverage{"a.go": {Concerns: []string{k1.ID}}, "b.go": {Note: "clean"}}
+		require.NoError(t, r.FinishReviewing(cov, files(t), policy))
+		require.Equal(t, review.Drafting, r.Phase)
+	})
+
+	t.Run("dropping the last pending concern advances to drafting", func(t *testing.T) {
+		r := planned(t)
+		k1, err := r.AddConcern(review.Concern{Path: "a.go", Line: 2, Note: "bug", Severity: "high"}, files(t))
+		require.NoError(t, err)
+
+		cov := review.Coverage{"a.go": {Concerns: []string{k1.ID}}, "b.go": {Note: "clean"}}
+		require.NoError(t, r.FinishReviewing(cov, files(t), policy))
+		require.Equal(t, review.Verifying, r.Phase)
+
+		_, err = r.RemoveConcern(k1.ID)
+		require.NoError(t, err)
+		require.Equal(t, review.Drafting, r.Phase)
+	})
+
+	t.Run("policy matches empty severity as medium", func(t *testing.T) {
+		require.True(t, policy.Matches(review.Concern{Kind: "", Severity: ""}))
+		require.False(t, policy.Matches(review.Concern{Kind: "", Severity: "nit"}))
+		require.False(t, review.VerifyPolicy{Enabled: false, Kinds: []string{"bug"}, Severities: []string{"high"}}.Matches(review.Concern{Severity: "high"}))
 	})
 }

@@ -81,11 +81,23 @@ interface Review {
     mergeable?: boolean;
     threads?: ReviewThread[];
   };
-  phase: "planning" | "reviewing" | "drafting" | "walkthrough" | "wrapup" | "submitted";
+  phase: "planning" | "reviewing" | "verifying" | "drafting" | "walkthrough" | "wrapup" | "submitted";
   overview: string;
   steps: Step[];
   current: number;
-  concerns: (Anchored & { note: string; kind?: string; severity?: string; source?: string; dismissed?: string; kept?: boolean })[];
+  concerns: (Anchored & {
+    note: string;
+    kind?: string;
+    severity?: string;
+    source?: string;
+    dismissed?: string;
+    kept?: boolean;
+    verification?: {
+      status: "pending" | "confirmed" | "refuted";
+      evidence?: string;
+      verifier?: string;
+    };
+  })[];
   nits?: boolean;
   comments: (Anchored & { body: string; author: string; approved?: boolean; offDiff?: boolean })[];
   reviewer: { harness?: string; done: boolean };
@@ -125,7 +137,7 @@ function useSnapshot() {
 }
 
 function isBrowsing(phase: Review["phase"] | undefined) {
-  return phase === "reviewing" || phase === "drafting" || phase === "walkthrough";
+  return phase === "reviewing" || phase === "verifying" || phase === "drafting" || phase === "walkthrough";
 }
 
 function prepMessage(review: Review): string | null {
@@ -137,6 +149,14 @@ function prepMessage(review: Review): string | null {
         return `${review.reviewer.harness} is reviewing the code for concerns.`;
       }
       return "The guide is looking for concerns.";
+    case "verifying": {
+      const candidates = review.concerns.filter((c) => c.verification);
+      const settled = candidates.filter((c) => c.verification?.status !== "pending").length;
+      if (candidates.length > 0) {
+        return `Verifying concerns (${settled} of ${candidates.length} settled).`;
+      }
+      return "Verifying candidate concerns.";
+    }
     case "drafting":
       return "The guide is drafting review comments.";
     case "submitted":
@@ -540,9 +560,11 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration, selec
       if (file) actions.revealLine(file.id, item.side === "LEFT" ? "old" : "new", item.line);
     };
 
+    const isVisibleConcern = (c: Review["concerns"][number]) =>
+      c.verification?.status !== "refuted" && (!c.dismissed || Boolean(c.kept));
+    const visibleConcerns = review.concerns.filter(isVisibleConcern);
     const isNit = (c: { severity?: string }) => c.severity === "low" || c.severity === "nit";
-    const isVisibleConcern = (c: { dismissed?: string; kept?: boolean }) => !c.dismissed || Boolean(c.kept);
-    const stepConcerns = inStep(review.concerns).filter(isVisibleConcern);
+    const stepConcerns = inStep(visibleConcerns);
     const nits = stepConcerns.filter(isNit);
     const concerns = review.nits ? stepConcerns : stepConcerns.filter((c) => !isNit(c));
     if (prep && !shownPrep) {
@@ -620,7 +642,7 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration, selec
       review.steps.forEach((s, i) => {
         const marker = current === i + 1 && isBrowsing(phase) ? "▸" : " ";
         const notes =
-          review.concerns.filter((c) => c.step === i + 1 && isVisibleConcern(c)).length +
+          visibleConcerns.filter((c) => c.step === i + 1).length +
           review.comments.filter((c) => c.step === i + 1).length;
         const lines = wrap(`${i + 1}. ${s.title}${notes ? ` (${notes})` : ""}`, text - 2);
         lines.forEach((line, n) => add(`${n === 0 ? marker : " "} ${line}`, theme.text, goTo(String(i + 1))));
@@ -735,7 +757,7 @@ function formatLine(side: "old" | "new", start: number, end: number): string {
 
 function noteLabel(note: ReviewNote, review: Review | null, index: number): string {
   const comment = review?.comments.find((c) => c.noteId === note.id);
-  const concern = review?.concerns.find((k) => k.noteId === note.id);
+  const concern = review?.concerns.find((k) => k.noteId === note.id && k.verification?.status !== "refuted");
   const range = noteRange(note);
   const line = range
     ? formatLine(range.side, range.start, range.end)

@@ -105,6 +105,10 @@ prguide start 1234 --guide claude --reviewer codex
 
 The reviewer opens in a third pane, files its concerns with `prguide concern add`, and its pane closes when it is done. That leaves Hunk and the guide, which is the one you talk to. The guide plans the steps straight away, waits for the reviewer, then drafts comments from what it found. Set the pair once in config to make it the default.
 
+## Concern verification
+
+At `deep` depth (or whenever `verify = "always"` under `[review]`), candidate `high` and `medium` bug concerns enter a `verifying` phase before comments are drafted. Each candidate gets an isolated prompt from `prguide concern verify <id>` containing only the file, line, diff hunk and claim, without the reviewer's reasoning. A separate subagent, or a non-interactive harness configured under `[roles] verifier` and run via `prguide concern verify --all` in a temporary detached worktree, checks the code and hands in `prguide concern verdict <id> --confirmed|--refuted --evidence "..."`. Refuted concerns stay in `review.json` with their evidence and are hidden from drafting and the viewer.
+
 ## Start reviews from agent-inbox
 
 [agent-inbox](https://github.com/jordanbyron/agent-inbox) can start a review from a pull request link and list it beside your agents. Add prguide to `~/.config/agent-inbox/config.toml` as a harness:
@@ -122,7 +126,7 @@ Make a new agent with the `review` harness, in the repository the pull request b
 
 | Status | When |
 | --- | --- |
-| working | The guide is planning the steps, looking for concerns, drafting comments or writing the summary |
+| working | The guide is planning the steps, looking for concerns, verifying concerns, drafting comments or writing the summary |
 | blocked | prguide is asking what to look for, the walkthrough is ready, or the review is ready to submit |
 | done | The review is posted |
 | idle | You quit Hunk before posting |
@@ -161,14 +165,19 @@ editor = "nvim"            # default: $VISUAL, then $EDITOR, then vi
 [roles]
 guide = "claude"
 reviewer = "codex"         # leave out and the guide reviews too
+verifier = ""              # optional non-interactive harness for concern verification
 
 [review]
 lenses = ["bugs", "design", "questions"]  # what a review looks for by default
 depth = "standard"         # quick, standard or deep
 ask = true                 # false starts with the defaults and no questions
+verify = "auto"            # auto (deep depth), always, or never
+verify_kinds = ["bug"]     # concern kinds checked before drafting
+verify_severity = ["high", "medium"]
 
 [harnesses.claude]
 command = ["claude", "--allowedTools", "Bash(prguide:*)", "--", "{prompt}"]
+verify = ["claude", "-p", "--allowedTools", "Bash(prguide:*)", "--", "{prompt}"]
 
 [harnesses.opus-careful]   # add as many as you like
 command = ["claude", "--model", "opus", "{prompt}"]
@@ -210,6 +219,8 @@ prguide prompts eject plan --repo
 | `reviewer` | The reviewer's brief |
 | `plan` | How to group changes into steps and write the overview |
 | `concerns` | How to file a concern, and how far each depth goes |
+| `verifying` | How the guide runs independent checks on candidate concerns |
+| `verify` | The isolated prompt handed to a verifier for one concern |
 | `lens-bugs`, `lens-design`, `lens-questions` | What each lens looks for |
 | `comments` | How to draft comments in your voice |
 | `walkthrough` | How to hand off the walkthrough once prep is done |

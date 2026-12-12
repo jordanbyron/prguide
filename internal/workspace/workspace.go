@@ -90,6 +90,9 @@ func (r Review) Workspace() Workspace {
 // Worktree is the checkout of the pull request's head.
 func (r Review) Worktree() string { return filepath.Join(r.Dir, "worktree") }
 
+// VerifyDir holds temporary detached worktrees created for verification runs.
+func (r Review) VerifyDir() string { return filepath.Join(r.Dir, "verify") }
+
 // Diff is the saved diff the plan and comments are checked against.
 func (r Review) Diff() string { return filepath.Join(r.Dir, "pr.diff") }
 
@@ -200,9 +203,51 @@ func (r Review) SaveDiff(ctx context.Context, git Runner, base, head string) (st
 	return string(out), nil
 }
 
+// CreateScratchWorktree checks out headSHA into a fresh detached git worktree
+// under the review's verify directory so verification never dirties Worktree.
+func (r Review) CreateScratchWorktree(ctx context.Context, git Runner, label, headSHA string) (string, error) {
+	repo := filepath.Dir(r.Workspace().Root)
+	if headSHA == "" {
+		headSHA = "HEAD"
+	}
+	if err := os.MkdirAll(r.VerifyDir(), 0o755); err != nil {
+		return "", fmt.Errorf("creating %s: %w", r.VerifyDir(), err)
+	}
+	dir, err := os.MkdirTemp(r.VerifyDir(), label+"-*")
+	if err != nil {
+		return "", fmt.Errorf("creating scratch worktree dir: %w", err)
+	}
+	if err := os.Remove(dir); err != nil {
+		return "", fmt.Errorf("preparing scratch worktree path: %w", err)
+	}
+	if _, err := git.Run(ctx, repo, "git", "worktree", "add", "--quiet", "--detach", dir, headSHA); err != nil {
+		return "", fmt.Errorf("creating scratch worktree: %w", err)
+	}
+	return dir, nil
+}
+
+// RemoveScratchWorktree deletes a temporary detached worktree created by
+// CreateScratchWorktree.
+func (r Review) RemoveScratchWorktree(ctx context.Context, git Runner, dir string) error {
+	repo := filepath.Dir(r.Workspace().Root)
+	var removeErr error
+	if _, err := git.Run(ctx, repo, "git", "worktree", "remove", "--force", dir); err != nil {
+		removeErr = fmt.Errorf("removing scratch worktree: %w", err)
+	}
+	if err := os.RemoveAll(dir); err != nil && removeErr == nil {
+		removeErr = fmt.Errorf("removing %s: %w", dir, err)
+	}
+	return removeErr
+}
+
 // Remove deletes the review's worktree, refs and folder.
 func (r Review) Remove(ctx context.Context, git Runner) error {
 	repo := filepath.Dir(r.Workspace().Root)
+	if entries, err := os.ReadDir(r.VerifyDir()); err == nil {
+		for _, e := range entries {
+			_, _ = git.Run(ctx, repo, "git", "worktree", "remove", "--force", filepath.Join(r.VerifyDir(), e.Name()))
+		}
+	}
 	if _, err := os.Stat(r.Worktree()); err == nil {
 		if _, err := git.Run(ctx, repo, "git", "worktree", "remove", "--force", r.Worktree()); err != nil {
 			return fmt.Errorf("removing the worktree: %w", err)

@@ -37,6 +37,9 @@ func concernLine(c review.Concern) string {
 	if c.Blocking {
 		tags = append(tags, "blocking")
 	}
+	if c.Verification != nil && c.Verification.Status != "" {
+		tags = append(tags, string(c.Verification.Status))
+	}
 	if c.Dismissed != "" {
 		if c.Kept {
 			tags = append(tags, "kept")
@@ -280,7 +283,7 @@ func (a *App) concernCommand() *cobra.Command {
 	_ = add.MarkFlagRequired("file")
 	_ = add.MarkFlagRequired("line")
 
-	var wait, asJSON bool
+	var wait, asJSON, includeAll bool
 	list := &cobra.Command{
 		Use:   "list",
 		Short: "List the concerns",
@@ -306,22 +309,29 @@ func (a *App) concernCommand() *cobra.Command {
 			}
 			if wait && r.Reviewer.Harness != "" && r.Phase == review.Reviewing {
 				if r, err = s.store.Update(func(r *review.Review) error {
-					return r.AdvanceFromReviewer()
+					return r.AdvanceFromReviewer(s.verifyPolicy(r))
 				}); err != nil {
 					return err
 				}
 			}
-			if asJSON {
-				return json.NewEncoder(a.Stdout).Encode(r.Concerns)
+			listed := r.ActiveConcerns()
+			if includeAll {
+				listed = r.Concerns
 			}
-			if wait && r.Phase == review.Drafting {
+			if asJSON {
+				return json.NewEncoder(a.Stdout).Encode(listed)
+			}
+			if wait && (r.Phase == review.Verifying || r.Phase == review.Drafting) {
 				return a.printPhase(cmd.Context(), s, r)
 			}
-			if len(r.Concerns) == 0 {
+			if len(listed) == 0 {
 				write(a.Stdout, "No concerns.\n")
 			}
-			for _, c := range r.Concerns {
+			for _, c := range listed {
 				write(a.Stdout, "%s (step %d)\n", concernLine(c), c.Step)
+				if c.Verification != nil && c.Verification.Evidence != "" {
+					write(a.Stdout, "  evidence: %s\n", c.Verification.Evidence)
+				}
 			}
 			if r.Reviewer.Harness != "" && !r.Reviewer.Done {
 				write(a.Stdout, "\n%s is still reviewing; --wait waits for it.\n", r.Reviewer.Harness)
@@ -331,6 +341,7 @@ func (a *App) concernCommand() *cobra.Command {
 	}
 	list.Flags().BoolVar(&wait, "wait", false, "wait until the reviewer has finished, then say what to do next")
 	list.Flags().BoolVar(&asJSON, "json", false, "print JSON")
+	list.Flags().BoolVar(&includeAll, "all", false, "include refuted concerns")
 
 	var dismissReason string
 	var keepNote bool
@@ -402,7 +413,7 @@ the diff to either the array of concern IDs filed on it or a short clean note.`,
 				if r.Reviewer.Harness != "" {
 					return r.FinishReviewer(coverage, files)
 				}
-				return r.FinishReviewing(coverage, files)
+				return r.FinishReviewing(coverage, files, s.verifyPolicy(r))
 			})
 			if err != nil {
 				return err
@@ -422,16 +433,22 @@ the diff to either the array of concern IDs filed on it or a short clean note.`,
 				}
 				return nil
 			}
-			write(a.Stdout, "Recorded %d concerns.\n", len(r.Concerns))
-			if r.Phase == review.Drafting {
+			switch r.Phase {
+			case review.Verifying:
+				write(a.Stdout, "Recorded %d concerns (%d to verify).\n", len(r.ActiveConcerns()), len(r.PendingVerifications()))
 				return a.printPhase(cmd.Context(), s, r)
+			case review.Drafting:
+				write(a.Stdout, "Recorded %d concerns.\n", len(r.ActiveConcerns()))
+				return a.printPhase(cmd.Context(), s, r)
+			default:
+				write(a.Stdout, "Recorded %d concerns.\n", len(r.ActiveConcerns()))
+				return nil
 			}
-			return nil
 		},
 	}
 	done.Flags().StringVar(&manifestFile, "file", "", "path to a JSON coverage manifest (- or omitted reads standard input)")
 
-	cmd.AddCommand(add, list, dismiss, &cobra.Command{
+	cmd.AddCommand(add, list, dismiss, a.concernVerifyCommand(), a.concernVerdictCommand(), &cobra.Command{
 		Use:   "rm <id>",
 		Short: "Drop a concern",
 		Args:  cobra.ExactArgs(1),
@@ -452,6 +469,196 @@ the diff to either the array of concern IDs filed on it or a short clean note.`,
 			return nil
 		},
 	}, done)
+	return cmd
+}
+
+func (a *App) concernVerifyCommand() *cobra.Command {
+	var runHarness, runAll bool
+	var verifier string
+	cmd := &cobra.Command{
+		Use:   "verify [id]",
+		Short: "Print or run an independent verification prompt for a concern",
+		Long: `Print or run an independent verification prompt for a concern.
+
+With a concern id alone, this prints the isolated verify prompt containing
+only the anchor, diff hunk and claim. With --run or --all, this runs the
+configured verifier harness in a temporary detached git worktree so the
+viewer's worktree stays clean.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			s, err := a.open(ctx)
+			if err != nil {
+				return err
+			}
+			if runAll && len(args) > 0 {
+				return errors.New("--all verifies every pending concern: leave the id out")
+			}
+			if !runAll && len(args) == 0 {
+				return errors.New("name a concern id, or pass --all")
+			}
+			r, err := s.store.Load()
+			if err != nil {
+				return err
+			}
+			files, err := s.files()
+			if err != nil {
+				return err
+			}
+			if !runHarness && !runAll {
+				c, err := r.Concern(args[0])
+				if err != nil {
+					return err
+				}
+				text, err := s.renderVerify(r, c, files, s.folder.Worktree())
+				if err != nil {
+					return err
+				}
+				write(a.Stdout, "%s\n", text)
+				return nil
+			}
+			if verifier == "" {
+				verifier = harnessName(s.cfg.Roles.Verifier)
+			}
+			if verifier == "" {
+				return errors.New("no verifier configured: set verifier under [roles] in config.toml or pass --verifier")
+			}
+			if len(s.cfg.VerifyCommand(verifier, "")) == 0 {
+				return fmt.Errorf("no harness named %q in the config", verifier)
+			}
+			wasVerifying := r.Phase == review.Verifying
+			var targets []review.Concern
+			if runAll {
+				targets = r.PendingVerifications()
+				if len(targets) == 0 {
+					write(a.Stdout, "No concerns waiting for verification.\n")
+					return nil
+				}
+			} else {
+				c, err := r.Concern(args[0])
+				if err != nil {
+					return err
+				}
+				targets = []review.Concern{c}
+			}
+			for _, target := range targets {
+				if err := a.runVerifier(ctx, s, r, files, target, verifier); err != nil {
+					return err
+				}
+			}
+			a.sync(ctx, s)
+			r, err = s.store.Load()
+			if err != nil {
+				return err
+			}
+			if wasVerifying && r.Phase == review.Drafting {
+				return a.printPhase(ctx, s, r)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&runHarness, "run", false, "run the configured verifier harness in a temporary detached worktree")
+	cmd.Flags().BoolVar(&runAll, "all", false, "run the configured verifier harness for every pending candidate concern")
+	cmd.Flags().StringVar(&verifier, "verifier", "", "harness to run (default: roles.verifier from config)")
+	return cmd
+}
+
+func (a *App) runVerifier(ctx context.Context, s *session, r *review.Review, files []diff.File, target review.Concern, verifier string) error {
+	scratch, err := s.folder.CreateScratchWorktree(ctx, a.Run, target.ID, r.PR.HeadSHA)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = s.folder.RemoveScratchWorktree(context.WithoutCancel(ctx), a.Run, scratch)
+	}()
+	promptText, err := s.renderVerify(r, target, files, scratch)
+	if err != nil {
+		return err
+	}
+	env := map[string]string{
+		"PRGUIDE_REVIEW":   s.folder.Dir,
+		"PRGUIDE_AGENT":    "1",
+		"PRGUIDE_VERIFIER": verifier,
+	}
+	if a.Self != "" {
+		env["PRGUIDE_BIN"] = a.Self
+		env["PATH"] = filepath.Dir(a.Self) + string(os.PathListSeparator) + a.Getenv("PATH")
+	}
+	argv := s.cfg.VerifyCommand(verifier, promptText)
+	if _, err := a.runWithEnv(ctx, scratch, env, argv); err != nil {
+		return fmt.Errorf("verifying %s with %s: %w", target.ID, verifier, err)
+	}
+	updatedReview, err := s.store.Load()
+	if err != nil {
+		return err
+	}
+	updated, err := updatedReview.Concern(target.ID)
+	if err != nil {
+		return err
+	}
+	if !updated.Confirmed() && !updated.Refuted() {
+		return fmt.Errorf("verifier %s finished without recording a verdict for %s", verifier, target.ID)
+	}
+	write(a.Stdout, "Verified %s (%s)\n", updated.ID, updated.Verification.Status)
+	return nil
+}
+
+func (a *App) concernVerdictCommand() *cobra.Command {
+	var confirmed, refuted bool
+	var evidence, verifier string
+	cmd := &cobra.Command{
+		Use:   "verdict <id>",
+		Short: "Record whether a candidate concern held up under verification",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			s, err := a.open(ctx)
+			if err != nil {
+				return err
+			}
+			if confirmed == refuted {
+				return errors.New("pass either --confirmed or --refuted")
+			}
+			verdict := review.VerdictConfirmed
+			if refuted {
+				verdict = review.VerdictRefuted
+			}
+			text, err := a.body(evidence, cmd.Flags().Changed("evidence"))
+			if err != nil {
+				return err
+			}
+			if verifier == "" {
+				verifier = a.Getenv("PRGUIDE_VERIFIER")
+			}
+			var updated review.Concern
+			var wasVerifying bool
+			r, err := s.store.Update(func(r *review.Review) error {
+				wasVerifying = r.Phase == review.Verifying
+				updated, err = r.RecordVerdict(args[0], verdict, text, verifier)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			a.sync(ctx, s)
+			settled, total := r.VerificationProgress()
+			switch {
+			case wasVerifying && r.Phase == review.Drafting:
+				write(a.Stdout, "Recorded verdict for %s (%s). All %d candidate concerns verified; the review is now in drafting.\n",
+					updated.ID, verdict, total)
+			case r.Phase == review.Verifying:
+				write(a.Stdout, "Recorded verdict for %s (%s). %d of %d verified.\n",
+					updated.ID, verdict, settled, total)
+			default:
+				write(a.Stdout, "Recorded verdict for %s (%s).\n", updated.ID, verdict)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&confirmed, "confirmed", false, "the concern held up")
+	cmd.Flags().BoolVar(&refuted, "refuted", false, "the concern did not hold up")
+	cmd.Flags().StringVar(&evidence, "evidence", "", "what you checked and found (- or omitted reads standard input)")
+	cmd.Flags().StringVar(&verifier, "verifier", "", "who verified the concern (default: PRGUIDE_VERIFIER)")
 	return cmd
 }
 
@@ -535,6 +742,9 @@ func (a *App) commentCommand() *cobra.Command {
 				concern, err := r.Concern(from)
 				if err != nil {
 					return err
+				}
+				if concern.Refuted() {
+					return fmt.Errorf("concern %s was refuted and cannot be drafted from", concern.ID)
 				}
 				draft.Path, draft.Line, draft.Side, draft.ConcernID = concern.Path, concern.Line, concern.Side, concern.ID
 			case file == "" || line == 0:
@@ -847,7 +1057,7 @@ func (a *App) commentFor(ctx context.Context, s *session, id string) (c review.C
 		return *c, false, nil
 	}
 	for _, concern := range r.Concerns {
-		if concern.NoteID != id && concern.ID != id {
+		if concern.Refuted() || (concern.NoteID != id && concern.ID != id) {
 			continue
 		}
 		files, err := s.files()

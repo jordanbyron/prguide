@@ -92,6 +92,43 @@ func TestHunkAt(t *testing.T) {
 	require.Equal(t, "func added() {}", main.Excerpt(diff.New, 4))
 }
 
+func TestHunkContext(t *testing.T) {
+	files, err := diff.Parse(patch)
+	require.NoError(t, err)
+	main := files[0]
+
+	cases := []struct {
+		name string
+		side diff.Side
+		line int
+		want string
+	}{
+		{
+			name: "new side includes hunk header and new line numbers",
+			side: diff.New,
+			line: 4,
+			want: "@@ -1,4 +1,5 @@ package main\n   1  package main\n   2  \n     -func old() {}\n   3 +func renamed() {}\n   4 +func added() {}\n   5  // end",
+		},
+		{
+			name: "old side includes old line numbers",
+			side: diff.Old,
+			line: 21,
+			want: "@@ -20,2 +21,1 @@ func tail() {\n  20  keep\n  21 -drop",
+		},
+		{
+			name: "missing line returns empty",
+			side: diff.New,
+			line: 99,
+			want: "",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			require.Equal(t, c.want, main.HunkContext(c.side, c.line))
+		})
+	}
+}
+
 func TestParseSide(t *testing.T) {
 	for input, want := range map[string]diff.Side{"": diff.New, "new": diff.New, "RIGHT": diff.New, "old": diff.Old, "left": diff.Old} {
 		got, err := diff.ParseSide(input)
