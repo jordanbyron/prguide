@@ -35,7 +35,7 @@ func main() {
 		// tool runner often hands that to the commands it starts.
 		IsTerminal: func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },
 	}
-	if err := app.Command().ExecuteContext(ctx); err != nil {
+	if err := app.Execute(ctx, os.Args[1:]); err != nil {
 		stop()
 		fail(err)
 	}

@@ -148,9 +148,7 @@ func (h *harness) run(stdin string, args ...string) (string, error) {
 		IsTerminal: func() bool { return h.tty },
 		NewViewer:  func(string) cli.Viewer { return h.viewer },
 	}
-	cmd := app.Command()
-	cmd.SetArgs(args)
-	err := cmd.ExecuteContext(context.Background())
+	err := app.Execute(context.Background(), args)
 	return out.String(), err
 }
 

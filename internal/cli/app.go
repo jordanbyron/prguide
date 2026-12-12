@@ -81,9 +81,24 @@ func (a *App) Command() *cobra.Command {
 		a.concernCommand(), a.commentCommand(), a.noteCommand(), a.syncCommand(),
 		a.wrapupCommand(), a.summaryCommand(), a.decideCommand(), a.submitCommand(),
 		a.checksCommand(), a.webCommand(),
-		a.voiceCommand(), a.promptsCommand(), a.statusCommand(), a.cleanCommand(), a.versionCommand(),
+		a.voiceCommand(), a.promptsCommand(), a.statusCommand(), a.refusalsCommand(), a.cleanCommand(), a.versionCommand(),
 	)
 	return root
+}
+
+// Execute runs the command tree and records agent command refusals in the
+// active review's log without changing the error returned to the caller.
+func (a *App) Execute(ctx context.Context, args []string) error {
+	root := a.Command()
+	if args == nil {
+		args = []string{}
+	}
+	root.SetArgs(args)
+	cmd, err := root.ExecuteContextC(ctx)
+	if err != nil && a.byAgent() && !errors.Is(err, context.Canceled) {
+		a.recordRefusal(ctx, cmd, err)
+	}
+	return err
 }
 
 // stampedVersion is set with -ldflags -X by the Homebrew formula, whose
@@ -136,19 +151,21 @@ func (a *App) settings(ws workspace.Workspace) (config.Config, prompt.Library, e
 	return cfg, library, err
 }
 
-func (a *App) open(ctx context.Context) (*session, error) {
-	var folder workspace.Review
+func (a *App) reviewFolder(ctx context.Context) (workspace.Review, error) {
 	if a.pr != 0 {
 		ws, err := workspace.Locate(ctx, a.Run, a.Dir)
 		if err != nil {
-			return nil, err
+			return workspace.Review{}, err
 		}
-		folder = ws.Review(a.pr)
-	} else {
-		var err error
-		if folder, err = workspace.Find(a.Getenv, a.Dir); err != nil {
-			return nil, err
-		}
+		return ws.Review(a.pr), nil
+	}
+	return workspace.Find(a.Getenv, a.Dir)
+}
+
+func (a *App) open(ctx context.Context) (*session, error) {
+	folder, err := a.reviewFolder(ctx)
+	if err != nil {
+		return nil, err
 	}
 	store := review.Store{Dir: folder.Dir}
 	if !store.Exists() {

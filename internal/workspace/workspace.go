@@ -103,6 +103,9 @@ func (r Review) Extension() string { return filepath.Join(r.Dir, "extension") }
 // it by.
 func (r Review) Session() string { return filepath.Join(r.Dir, "session") }
 
+// Refusals is the JSONL log of commands prguide refused an agent.
+func (r Review) Refusals() string { return filepath.Join(r.Dir, "refusals.jsonl") }
+
 // Number is the pull request the review is of.
 func (r Review) Number() string { return filepath.Base(r.Dir) }
 
