@@ -287,3 +287,27 @@ func IsTestFile(p string) bool {
 	}
 	return false
 }
+
+// HunkContext returns the formatted diff hunk containing line on side, with
+// line numbers for that side, or "" when the diff does not show that line.
+func (f File) HunkContext(side Side, line int) string {
+	n := f.HunkAt(side, line)
+	if n == 0 {
+		return ""
+	}
+	h := f.Hunks[n-1]
+	lines := make([]string, 0, len(h.Lines)+1)
+	lines = append(lines, h.Header)
+	for _, l := range h.Lines {
+		num := l.New
+		if side == Old {
+			num = l.Old
+		}
+		if num > 0 {
+			lines = append(lines, fmt.Sprintf("%4d %c%s", num, l.Kind, l.Text))
+		} else {
+			lines = append(lines, fmt.Sprintf("     %c%s", l.Kind, l.Text))
+		}
+	}
+	return strings.Join(lines, "\n")
+}

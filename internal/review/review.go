@@ -21,6 +21,7 @@ type Phase string
 const (
 	Planning    Phase = "planning"
 	Reviewing   Phase = "reviewing"
+	Verifying   Phase = "verifying"
 	Drafting    Phase = "drafting"
 	Walkthrough Phase = "walkthrough"
 	WrapUp      Phase = "wrapup"
@@ -30,7 +31,7 @@ const (
 // InPrep reports whether the agents are still preparing the review before the
 // walkthrough begins.
 func (p Phase) InPrep() bool {
-	return p == Planning || p == Reviewing || p == Drafting
+	return p == Planning || p == Reviewing || p == Verifying || p == Drafting
 }
 
 // Review is everything saved about one guided review.
@@ -206,6 +207,51 @@ type HunkRef struct {
 	New    [2]int `json:"new"`
 }
 
+// Verdict is the outcome of independent verification on a candidate concern.
+type Verdict string
+
+// Verification outcomes for a candidate concern.
+const (
+	VerdictPending   Verdict = "pending"
+	VerdictConfirmed Verdict = "confirmed"
+	VerdictRefuted   Verdict = "refuted"
+)
+
+// Verification records whether a candidate concern held up under an
+// independent check.
+type Verification struct {
+	Status   Verdict `json:"status"`
+	Evidence string  `json:"evidence,omitempty"`
+	Verifier string  `json:"verifier,omitempty"`
+}
+
+// VerifyPolicy decides which filed concerns require independent verification
+// before drafting comments.
+type VerifyPolicy struct {
+	Enabled    bool
+	Kinds      []string
+	Severities []string
+}
+
+// Matches reports whether c requires verification under p.
+func (p VerifyPolicy) Matches(c Concern) bool {
+	if !p.Enabled || c.Refuted() {
+		return false
+	}
+	kind := c.Kind
+	if kind == "" {
+		kind = "bug"
+	}
+	sev := c.Severity
+	switch sev {
+	case "":
+		sev = "medium"
+	case "nit":
+		sev = "low"
+	}
+	return slices.Contains(p.Kinds, kind) && slices.Contains(p.Severities, sev)
+}
+
 // Concern is something the person reviewing should look hard at. It is never
 // posted; a comment drafted from it is.
 type Concern struct {
@@ -225,8 +271,24 @@ type Concern struct {
 	// Dismissed records why this concern was resolved without a review comment.
 	// A dismissed concern stays out of the walkthrough unless Kept is true, in
 	// which case it stays visible as a note for the person reviewing.
-	Dismissed string `json:"dismissed,omitempty"`
-	Kept      bool   `json:"kept,omitempty"`
+	Dismissed    string        `json:"dismissed,omitempty"`
+	Kept         bool          `json:"kept,omitempty"`
+	Verification *Verification `json:"verification,omitempty"`
+}
+
+// Refuted reports whether an independent check refuted the concern.
+func (c Concern) Refuted() bool {
+	return c.Verification != nil && c.Verification.Status == VerdictRefuted
+}
+
+// Confirmed reports whether an independent check confirmed the concern.
+func (c Concern) Confirmed() bool {
+	return c.Verification != nil && c.Verification.Status == VerdictConfirmed
+}
+
+// PendingVerification reports whether the concern is waiting for a verdict.
+func (c Concern) PendingVerification() bool {
+	return c.Verification != nil && c.Verification.Status == VerdictPending
 }
 
 // Coverage maps every changed file in the diff to the concerns filed on it or
@@ -422,7 +484,7 @@ func (r *Review) validateCoverage(coverage Coverage, files []diff.File) (Coverag
 	activeByPath := map[string][]string{}
 	for _, c := range r.Concerns {
 		concernByID[c.ID] = c
-		if c.Dismissed == "" {
+		if !c.Refuted() && c.Dismissed == "" {
 			activeByPath[c.Path] = append(activeByPath[c.Path], c.ID)
 		}
 	}
@@ -502,10 +564,34 @@ func (r *Review) FinishReviewer(coverage Coverage, files []diff.File) error {
 	return nil
 }
 
+func (r *Review) enterVerificationOrDrafting(policy VerifyPolicy) {
+	if r.Phase != Reviewing {
+		return
+	}
+	pending := 0
+	for i := range r.Concerns {
+		if !policy.Matches(r.Concerns[i]) {
+			continue
+		}
+		if r.Concerns[i].Verification == nil {
+			r.Concerns[i].Verification = &Verification{Status: VerdictPending}
+		}
+		if r.Concerns[i].PendingVerification() {
+			pending++
+		}
+	}
+	if pending > 0 {
+		r.Phase = Verifying
+	} else {
+		r.Phase = Drafting
+	}
+}
+
 // FinishReviewing validates coverage and moves a review from reviewing to
-// drafting once all concerns have been filed. Calling it once drafting or
-// walkthrough has begun leaves the phase as it is.
-func (r *Review) FinishReviewing(coverage Coverage, files []diff.File) error {
+// verifying when policy selects candidate concerns to check, or straight to
+// drafting otherwise. Calling it once verifying, drafting or walkthrough has
+// begun leaves the phase as it is.
+func (r *Review) FinishReviewing(coverage Coverage, files []diff.File, policy VerifyPolicy) error {
 	if r.Phase == Submitted {
 		return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
 	}
@@ -517,15 +603,13 @@ func (r *Review) FinishReviewing(coverage Coverage, files []diff.File) error {
 		return err
 	}
 	r.Coverage = normalized
-	if r.Phase == Reviewing {
-		r.Phase = Drafting
-	}
+	r.enterVerificationOrDrafting(policy)
 	return nil
 }
 
-// AdvanceFromReviewer moves a two-agent review from reviewing to drafting once
-// the separate reviewer has finished.
-func (r *Review) AdvanceFromReviewer() error {
+// AdvanceFromReviewer moves a two-agent review from reviewing to verifying or
+// drafting once the separate reviewer has finished.
+func (r *Review) AdvanceFromReviewer(policy VerifyPolicy) error {
 	if r.Phase == Submitted {
 		return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
 	}
@@ -535,14 +619,83 @@ func (r *Review) AdvanceFromReviewer() error {
 	if r.Reviewer.Harness != "" && !r.Reviewer.Done {
 		return fmt.Errorf("%s is still reviewing: wait for it with `prguide concern list --wait`", r.Reviewer.Harness)
 	}
-	if r.Phase == Reviewing {
-		r.Phase = Drafting
-	}
+	r.enterVerificationOrDrafting(policy)
 	return nil
 }
 
+// RecordVerdict records a verifier's outcome for the concern with id. Once
+// every candidate concern is settled, a review in verifying advances to
+// drafting.
+func (r *Review) RecordVerdict(id string, verdict Verdict, evidence, verifier string) (Concern, error) {
+	if r.Phase == Submitted {
+		return Concern{}, fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
+	}
+	if verdict != VerdictConfirmed && verdict != VerdictRefuted {
+		return Concern{}, fmt.Errorf("verdict must be confirmed or refuted")
+	}
+	evidence = strings.TrimSpace(evidence)
+	if evidence == "" {
+		return Concern{}, fmt.Errorf("verdict needs evidence explaining what was checked")
+	}
+	idx := slices.IndexFunc(r.Concerns, func(c Concern) bool { return c.ID == id })
+	if idx < 0 {
+		return Concern{}, fmt.Errorf("no concern %s", id)
+	}
+	r.Concerns[idx].Verification = &Verification{
+		Status:   verdict,
+		Evidence: evidence,
+		Verifier: verifier,
+	}
+	if r.Phase == Verifying {
+		settled, total := r.VerificationProgress()
+		if settled == total {
+			r.Phase = Drafting
+		}
+	}
+	return r.Concerns[idx], nil
+}
+
+// ActiveConcerns returns the concerns that have not been refuted.
+func (r *Review) ActiveConcerns() []Concern {
+	active := make([]Concern, 0, len(r.Concerns))
+	for _, c := range r.Concerns {
+		if !c.Refuted() {
+			active = append(active, c)
+		}
+	}
+	return active
+}
+
+// PendingVerifications returns the candidate concerns still waiting for a
+// verdict.
+func (r *Review) PendingVerifications() []Concern {
+	var pending []Concern
+	for _, c := range r.Concerns {
+		if c.PendingVerification() {
+			pending = append(pending, c)
+		}
+	}
+	return pending
+}
+
+// VerificationProgress reports how many candidate concerns have a verdict and
+// how many candidate concerns exist in all.
+func (r *Review) VerificationProgress() (settled, total int) {
+	for _, c := range r.Concerns {
+		if c.Verification == nil {
+			continue
+		}
+		total++
+		if c.Verification.Status != VerdictPending {
+			settled++
+		}
+	}
+	return settled, total
+}
+
 // UnaddressedConcerns returns the high- and medium-severity concerns that have
-// neither a linked comment nor an explicit dismissal.
+// neither a linked comment nor an explicit dismissal. Refuted concerns do not
+// need drafting.
 func (r *Review) UnaddressedConcerns() []Concern {
 	linked := map[string]bool{}
 	for _, c := range r.Comments {
@@ -552,6 +705,9 @@ func (r *Review) UnaddressedConcerns() []Concern {
 	}
 	var missing []Concern
 	for _, c := range r.Concerns {
+		if c.Refuted() {
+			continue
+		}
 		if c.Severity != "high" && c.Severity != "medium" {
 			continue
 		}
@@ -579,6 +735,9 @@ func (r *Review) FinishDrafting() error {
 			return fmt.Errorf("%s is still reviewing: wait for it with `prguide concern list --wait`", r.Reviewer.Harness)
 		}
 		return fmt.Errorf("finish looking for concerns first")
+	case Verifying:
+		settled, total := r.VerificationProgress()
+		return fmt.Errorf("verify candidate concerns first (%d of %d settled)", settled, total)
 	case WrapUp:
 		return fmt.Errorf("the review is already wrapping up")
 	case Drafting:
@@ -873,6 +1032,12 @@ func (r *Review) RemoveConcern(id string) (Concern, error) {
 	for i, c := range r.Concerns {
 		if c.ID == id {
 			r.Concerns = slices.Delete(r.Concerns, i, i+1)
+			if r.Phase == Verifying {
+				settled, total := r.VerificationProgress()
+				if settled == total {
+					r.Phase = Drafting
+				}
+			}
 			return c, nil
 		}
 	}
@@ -963,21 +1128,21 @@ func (r *Review) RemoveComment(id string) (Comment, error) {
 
 // browsing reports whether the review has steps the person can move through.
 func (r *Review) browsing() bool {
-	return r.Phase == Reviewing || r.Phase == Drafting || r.Phase == Walkthrough
+	return r.Phase == Reviewing || r.Phase == Verifying || r.Phase == Drafting || r.Phase == Walkthrough
 }
 
 // ShowsConcern reports whether a concern belongs on screen now. A concern
 // shows only during its own step, so the person meets a few at a time and
-// the overview stays clear.
-// A nit stays folded away until the person asks for the step's nits.
+// the overview stays clear. Refuted concerns stay hidden, and a nit stays
+// folded away until the person asks for the step's nits.
 func (r *Review) ShowsConcern(c Concern) bool {
 	return !c.Hidden() && r.browsing() && r.Current > 0 && c.Step == r.Current && (r.Nits || !c.Nit())
 }
 
-// Hidden reports whether a concern was dismissed and should stay out of the
-// walkthrough.
+// Hidden reports whether a concern was refuted or dismissed and should stay out
+// of the walkthrough.
 func (c Concern) Hidden() bool {
-	return c.Dismissed != "" && !c.Kept
+	return c.Refuted() || (c.Dismissed != "" && !c.Kept)
 }
 
 // Nit reports whether the concern is minor enough to fold away.

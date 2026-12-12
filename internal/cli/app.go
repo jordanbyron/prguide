@@ -55,6 +55,9 @@ type App struct {
 	// Foreground runs a program on this terminal until it exits, which is
 	// how start --here puts the viewer in the pane it was run in.
 	Foreground func(ctx context.Context, dir string, env map[string]string, argv []string) error
+	// RunWithEnv runs a non-interactive program with extra environment
+	// variables, used to invoke verifier harnesses in a scratch worktree.
+	RunWithEnv func(ctx context.Context, dir string, env map[string]string, argv []string) ([]byte, error)
 	// NewViewer builds the viewer for a worktree; tests replace it.
 	NewViewer func(worktree string) Viewer
 
@@ -187,11 +190,24 @@ func (s *session) files() ([]diff.File, error) {
 	return diff.Parse(string(data))
 }
 
+// verifyData holds only the anchor, diff hunk and claim for verify.md.
+type verifyData struct {
+	ID       string
+	Path     string
+	Line     int
+	Side     string
+	Kind     string
+	Severity string
+	Claim    string
+	Hunk     string
+}
+
 // promptData is what every prompt template can use.
 type promptData struct {
 	PR         review.PullRequest
 	SelfReview bool
 	Reviewer   string
+	Verifier   string
 	Worktree   string
 	Diff       string
 	Step       int
@@ -200,12 +216,15 @@ type promptData struct {
 	Lenses  []string
 	Depth   string
 	Looking string
+	Pending []review.Concern
+	Verify  verifyData
 }
 
 func (s *session) promptData(r *review.Review) (promptData, error) {
 	data := promptData{
-		PR: r.PR, SelfReview: r.PR.Own(), Reviewer: r.Reviewer.Harness, Worktree: s.folder.Worktree(),
-		Diff: s.folder.Diff(), Step: r.Current, Lenses: r.Lenses, Depth: r.Depth,
+		PR: r.PR, SelfReview: r.PR.Own(), Reviewer: r.Reviewer.Harness, Verifier: harnessName(s.cfg.Roles.Verifier),
+		Worktree: s.folder.Worktree(), Diff: s.folder.Diff(), Step: r.Current,
+		Lenses: r.Lenses, Depth: r.Depth, Pending: r.PendingVerifications(),
 	}
 	// A review saved before there was a choice looks for everything.
 	if len(data.Lenses) == 0 {
@@ -238,6 +257,65 @@ func (s *session) render(name string, r *review.Review) (string, error) {
 		return "", err
 	}
 	return s.prompts.Render(name, data)
+}
+
+// renderVerify builds the isolated verification prompt for c without the
+// reviewer's reasoning chain, overview or other concerns.
+func (s *session) renderVerify(r *review.Review, c review.Concern, files []diff.File, worktree string) (string, error) {
+	var hunkCtx string
+	if file, ok := diff.Find(files, c.Path); ok {
+		hunkCtx = file.HunkContext(c.Side, c.Line)
+	}
+	side := "new"
+	if c.Side == diff.Old {
+		side = "old"
+	}
+	data := promptData{
+		PR:       r.PR,
+		Worktree: worktree,
+		Diff:     s.folder.Diff(),
+		Verify: verifyData{
+			ID:       c.ID,
+			Path:     c.Path,
+			Line:     c.Line,
+			Side:     side,
+			Kind:     kindOf(c),
+			Severity: c.Severity,
+			Claim:    c.Note,
+			Hunk:     hunkCtx,
+		},
+	}
+	return s.prompts.Render("verify", data)
+}
+
+func (s *session) verifyPolicy(r *review.Review) review.VerifyPolicy {
+	depth := r.Depth
+	if depth == "" {
+		depth = config.Default().Review.Depth
+	}
+	kinds := s.cfg.Review.VerifyKinds
+	if len(kinds) == 0 {
+		kinds = config.Default().Review.VerifyKinds
+	}
+	severities := s.cfg.Review.VerifySeverity
+	if len(severities) == 0 {
+		severities = config.Default().Review.VerifySeverity
+	}
+	return review.VerifyPolicy{
+		Enabled:    s.cfg.Review.VerifyEnabled(depth),
+		Kinds:      kinds,
+		Severities: severities,
+	}
+}
+
+func (a *App) runWithEnv(ctx context.Context, dir string, env map[string]string, argv []string) ([]byte, error) {
+	if a.RunWithEnv != nil {
+		return a.RunWithEnv(ctx, dir, env, argv)
+	}
+	if len(argv) == 0 {
+		return nil, errors.New("empty command")
+	}
+	return a.Run.Run(ctx, dir, argv[0], argv[1:]...)
 }
 
 func (s *session) say(w io.Writer, r *review.Review, names ...string) error {

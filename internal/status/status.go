@@ -66,6 +66,14 @@ func Of(r *review.Review) Record {
 		rec.State, rec.Msg = Working, "Planning the walkthrough"
 	case review.Reviewing:
 		rec.State, rec.Msg = Working, "Looking for concerns"
+	case review.Verifying:
+		settled, total := r.VerificationProgress()
+		rec.State = Working
+		if total > 0 {
+			rec.Msg = fmt.Sprintf("Verifying concerns (%d/%d settled)", settled, total)
+		} else {
+			rec.Msg = "Verifying concerns"
+		}
 	case review.Drafting:
 		rec.State, rec.Msg = Working, "Drafting comments"
 	case review.WrapUp:

@@ -137,6 +137,8 @@ type harness struct {
 	ran *[]string
 	// runner, when set, replaces the default noPrograms runner.
 	runner cli.Runner
+	// runWithEnv, when set, intercepts harness-spawned non-interactive commands.
+	runWithEnv func(ctx context.Context, dir string, env map[string]string, argv []string) ([]byte, error)
 }
 
 func newHarness(t *testing.T) *harness {
@@ -167,6 +169,7 @@ func (h *harness) run(stdin string, args ...string) (string, error) {
 		Run: runner, Getenv: func(k string) string { return h.env[k] }, Dir: h.dir,
 		Stdin: strings.NewReader(stdin), Stdout: &out, Stderr: &out,
 		IsTerminal: func() bool { return h.tty },
+		RunWithEnv: h.runWithEnv,
 		NewViewer:  func(string) cli.Viewer { return h.viewer },
 	}
 	err := app.Execute(context.Background(), args)
@@ -1692,4 +1695,272 @@ func TestDraftingAccountingAndConcernDismiss(t *testing.T) {
 	out = h.must("", "comment", "done")
 	require.Equal(t, review.Walkthrough, h.review().Phase)
 	require.Contains(t, out, "## Walkthrough")
+}
+
+func TestVerificationPhaseSubagentFlow(t *testing.T) {
+	h := newHarness(t)
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.Depth = "deep"
+		return nil
+	})
+	require.NoError(t, err)
+
+	h.must(plan, "plan", "set")
+	h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--severity", "high", "--note", "two overflows counter")
+	h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--severity", "medium", "--note", "six is unchecked")
+	h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--kind", "design", "--severity", "high", "--note", "consider renaming two")
+
+	out := h.must(`{"a.go":["k1","k3"],"b.go":["k2"]}`, "concern", "done")
+	require.Equal(t, review.Verifying, h.review().Phase)
+	require.Contains(t, out, "Recorded 3 concerns (2 to verify).")
+	require.Contains(t, out, "Run prguide concern verify k1 and do what it says.")
+	require.Contains(t, out, "Run prguide concern verify k2 and do what it says.")
+	require.NotContains(t, out, "verify k3")
+	require.NotContains(t, out, "## Draft the review comments")
+
+	// context is idempotent in verifying.
+	firstCtx := h.must("", "context")
+	require.Equal(t, firstCtx, h.must("", "context"))
+	require.Contains(t, firstCtx, "Phase: verifying")
+	require.Contains(t, firstCtx, "Run prguide concern verify k1 and do what it says.")
+	require.NotContains(t, firstCtx, "## Draft the review comments")
+
+	// status reports verification progress.
+	statusOut := h.must("", "status")
+	require.Contains(t, statusOut, "phase: verifying")
+	require.Contains(t, statusOut, "verification: 0/2 settled (0 confirmed, 0 refuted)")
+
+	// comment done is blocked until all candidates are settled.
+	_, err = h.run("", "comment", "done")
+	require.ErrorContains(t, err, "verify candidate concerns first (0 of 2 settled)")
+
+	// concern verify prints only the anchor, diff hunk and claim, without overview or other concerns.
+	verifyOut := h.must("", "concern", "verify", "k1")
+	require.Contains(t, verifyOut, "Verify concern k1")
+	require.Contains(t, verifyOut, "File: `a.go`")
+	require.Contains(t, verifyOut, "Line: 2 (new side)")
+	require.Contains(t, verifyOut, "two overflows counter")
+	require.Contains(t, verifyOut, "@@ -1,2 +1,3 @@")
+	require.Contains(t, verifyOut, "+two")
+	require.NotContains(t, verifyOut, "Adds two and six.")
+	require.NotContains(t, verifyOut, "six is unchecked")
+	require.NotContains(t, verifyOut, "consider renaming two")
+
+	// Confirm k1: still verifying with 1 of 2 settled.
+	v1 := h.must("", "concern", "verdict", "k1", "--confirmed", "--evidence", "Checked caller at a.go:1; no bounds check.")
+	require.Contains(t, v1, "1 of 2 verified")
+	require.Equal(t, review.Verifying, h.review().Phase)
+	ctxAfterOne := h.must("", "context")
+	require.NotContains(t, ctxAfterOne, "verify k1")
+	require.Contains(t, ctxAfterOne, "verify k2")
+
+	// Open step 2 so k2 is shown in the viewer, then refute k2 and confirm its note disappears.
+	h.must("", "step", "show", "2")
+	require.Equal(t, []string{"six is unchecked"}, h.viewer.bodies())
+
+	v2 := h.must("", "concern", "verdict", "k2", "--refuted", "--evidence", "Caller validates six before b.go:6.")
+	require.Contains(t, v2, "All 2 candidate concerns verified; the review is now in drafting.")
+	require.Equal(t, review.Drafting, h.review().Phase)
+	require.Empty(t, h.viewer.bodies(), "refuted concern note must be removed from the viewer")
+
+	// Refuted concern is preserved in review.json with evidence.
+	saved := h.review()
+	k2, err := saved.Concern("k2")
+	require.NoError(t, err)
+	require.True(t, k2.Refuted())
+	require.Equal(t, "Caller validates six before b.go:6.", k2.Verification.Evidence)
+
+	// Drafting context shows confirmed k1 (with evidence) and design k3, but hides refuted k2.
+	draftCtx := h.must("", "context")
+	require.Contains(t, draftCtx, "Phase: drafting")
+	require.Contains(t, draftCtx, "two overflows counter")
+	require.Contains(t, draftCtx, "Checked caller at a.go:1; no bounds check.")
+	require.Contains(t, draftCtx, "consider renaming two")
+	require.NotContains(t, draftCtx, "six is unchecked")
+	require.Contains(t, draftCtx, "## Draft the review comments")
+
+	// concern list hides refuted by default; --all includes it.
+	listOut := h.must("", "concern", "list")
+	require.Contains(t, listOut, "k1")
+	require.NotContains(t, listOut, "k2")
+	listAllOut := h.must("", "concern", "list", "--all")
+	require.Contains(t, listAllOut, "k2 [bug, medium, refuted]")
+	require.Contains(t, listAllOut, "Caller validates six before b.go:6.")
+
+	// Drafting a comment from a refuted concern is refused.
+	_, err = h.run("body", "comment", "add", "--from", "k2")
+	require.ErrorContains(t, err, "was refuted")
+
+	// Account for active high concerns k1 and k3; refuted k2 does not block drafting.
+	h.must("guard the counter overflow here", "comment", "add", "--from", "k1")
+	h.must("", "concern", "dismiss", "k3", "--reason", "name matches surrounding package")
+
+	// Drafting can now complete into walkthrough.
+	h.must("", "comment", "done")
+	require.Equal(t, review.Walkthrough, h.review().Phase)
+}
+
+func TestVerificationPhaseTwoAgentMode(t *testing.T) {
+	h := newHarness(t)
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.Reviewer.Harness = "codex"
+		r.Depth = "deep"
+		return nil
+	})
+	require.NoError(t, err)
+
+	h.must(plan, "plan", "set")
+	h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--severity", "high", "--note", "two is wrong")
+	h.must(`{"a.go":["k1"],"b.go":"clean"}`, "concern", "done")
+	require.True(t, h.review().Reviewer.Done)
+	require.Equal(t, review.Reviewing, h.review().Phase)
+
+	waitOut := h.must("", "concern", "list", "--wait")
+	require.Equal(t, review.Verifying, h.review().Phase)
+	require.Contains(t, waitOut, "Run prguide concern verify k1 and do what it says.")
+
+	h.must("", "concern", "verdict", "k1", "--confirmed", "--evidence", "Verified in a.go.")
+	require.Equal(t, review.Drafting, h.review().Phase)
+	require.Contains(t, h.must("", "context"), "## Draft the review comments")
+}
+
+func TestVerificationPhasePolicy(t *testing.T) {
+	cases := []struct {
+		name      string
+		depth     string
+		cfg       string
+		kind      string
+		severity  string
+		wantPhase review.Phase
+	}{
+		{name: "standard depth skips auto verification", depth: "standard", kind: "bug", severity: "high", wantPhase: review.Drafting},
+		{name: "deep depth with verify never skips verification", depth: "deep", cfg: "[review]\nverify = \"never\"\n", kind: "bug", severity: "high", wantPhase: review.Drafting},
+		{name: "deep depth with non-matching kind skips verification", depth: "deep", kind: "design", severity: "high", wantPhase: review.Drafting},
+		{name: "deep depth with low severity skips verification", depth: "deep", kind: "bug", severity: "low", wantPhase: review.Drafting},
+		{name: "quick depth with verify always enters verifying", depth: "quick", cfg: "[review]\nverify = \"always\"\n", kind: "bug", severity: "high", wantPhase: review.Verifying},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			if tc.cfg != "" {
+				cfgPath := filepath.Join(filepath.Dir(filepath.Dir(h.dir)), "config.toml")
+				require.NoError(t, os.WriteFile(cfgPath, []byte(tc.cfg), 0o644))
+			}
+			_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+				r.Depth = tc.depth
+				return nil
+			})
+			require.NoError(t, err)
+
+			h.must(plan, "plan", "set")
+			h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--kind", tc.kind, "--severity", tc.severity, "--note", "check me")
+			h.must(`{"a.go":["k1"],"b.go":"clean"}`, "concern", "done")
+			require.Equal(t, tc.wantPhase, h.review().Phase)
+		})
+	}
+}
+
+func TestVerificationHarnessSpawnInScratchWorktree(t *testing.T) {
+	h := newHarness(t)
+	cfgPath := filepath.Join(filepath.Dir(filepath.Dir(h.dir)), "config.toml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte("[roles]\nverifier = \"claude\"\n[review]\nverify = \"always\"\n"), 0o644))
+
+	h.must(plan, "plan", "set")
+	h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--severity", "high", "--note", "first bug")
+	h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--severity", "medium", "--note", "second bug")
+
+	doneOut := h.must(`{"a.go":["k1"],"b.go":["k2"]}`, "concern", "done")
+	require.Equal(t, review.Verifying, h.review().Phase)
+	require.Contains(t, doneOut, "prguide concern verify --all")
+
+	var ran []string
+	h.ran = &ran
+	var spawnedDirs []string
+	h.runWithEnv = func(_ context.Context, dir string, env map[string]string, argv []string) ([]byte, error) {
+		spawnedDirs = append(spawnedDirs, dir)
+		require.Contains(t, dir, filepath.Join(h.dir, "verify"))
+		require.NotEqual(t, filepath.Join(h.dir, "worktree"), dir)
+		require.Equal(t, h.dir, env["PRGUIDE_REVIEW"])
+		require.Equal(t, "1", env["PRGUIDE_AGENT"])
+		require.Equal(t, "claude", env["PRGUIDE_VERIFIER"])
+		require.Equal(t, []string{"claude", "-p", "--allowedTools", "Bash(prguide:*)", "--"}, argv[:5])
+		promptText := argv[5]
+		require.Contains(t, promptText, dir)
+		require.NotContains(t, promptText, filepath.Join(h.dir, "worktree"))
+
+		if strings.Contains(promptText, "Verify concern k1") {
+			_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+				_, err := r.RecordVerdict("k1", review.VerdictConfirmed, "Confirmed in scratch.", env["PRGUIDE_VERIFIER"])
+				return err
+			})
+			return nil, err
+		}
+		_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+			_, err := r.RecordVerdict("k2", review.VerdictRefuted, "Refuted in scratch.", env["PRGUIDE_VERIFIER"])
+			return err
+		})
+		return nil, err
+	}
+
+	out := h.must("", "concern", "verify", "--all")
+	require.Equal(t, review.Drafting, h.review().Phase)
+	require.Len(t, spawnedDirs, 2)
+	require.Contains(t, out, "Verified k1 (confirmed)")
+	require.Contains(t, out, "Verified k2 (refuted)")
+	require.Contains(t, out, "## Draft the review comments")
+	require.Contains(t, out, "first bug")
+	require.NotContains(t, out, "second bug")
+
+	// Verify scratch worktrees were both added and removed cleanly.
+	adds, removes := 0, 0
+	for _, cmd := range ran {
+		if strings.HasPrefix(cmd, "git worktree add --quiet --detach ") {
+			adds++
+		}
+		if strings.HasPrefix(cmd, "git worktree remove --force ") {
+			removes++
+		}
+	}
+	require.Equal(t, 2, adds)
+	require.Equal(t, 2, removes)
+}
+
+func TestVerificationErrors(t *testing.T) {
+	t.Run("verdict flag validation", func(t *testing.T) {
+		h := newHarness(t)
+		h.must(plan, "plan", "set")
+		h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--note", "bug")
+
+		_, err := h.run("", "concern", "verdict", "k1", "--evidence", "e")
+		require.ErrorContains(t, err, "pass either --confirmed or --refuted")
+
+		_, err = h.run("", "concern", "verdict", "k1", "--confirmed", "--refuted", "--evidence", "e")
+		require.ErrorContains(t, err, "pass either --confirmed or --refuted")
+
+		_, err = h.run("", "concern", "verdict", "k1", "--confirmed", "--evidence", "")
+		require.ErrorContains(t, err, "needs evidence")
+	})
+
+	t.Run("verify --run requires configured verifier or flag", func(t *testing.T) {
+		h := newHarness(t)
+		h.must(plan, "plan", "set")
+		h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--note", "bug")
+
+		_, err := h.run("", "concern", "verify", "k1", "--run")
+		require.ErrorContains(t, err, "no verifier configured")
+	})
+
+	t.Run("verifier that records no verdict returns an error", func(t *testing.T) {
+		h := newHarness(t)
+		h.must(plan, "plan", "set")
+		h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--note", "bug")
+		var ran []string
+		h.ran = &ran
+		h.runWithEnv = func(context.Context, string, map[string]string, []string) ([]byte, error) {
+			return nil, nil
+		}
+
+		_, err := h.run("", "concern", "verify", "k1", "--run", "--verifier", "claude")
+		require.ErrorContains(t, err, "without recording a verdict for k1")
+	})
 }

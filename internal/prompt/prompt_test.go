@@ -10,6 +10,16 @@ import (
 	"github.com/jordanbyron/prguide/internal/prompt"
 )
 
+type verifyTarget struct {
+	ID, Path string
+	Line     int
+}
+
+type verifyData struct {
+	ID, Path, Side, Kind, Severity, Claim, Hunk string
+	Line                                        int
+}
+
 type data struct {
 	PR struct {
 		Number                       int
@@ -18,10 +28,14 @@ type data struct {
 	}
 	SelfReview bool
 	Reviewer   string
+	Verifier   string
+	Worktree   string
 	Diff       string
 	Lenses     []string
 	Depth      string
 	Looking    string
+	Pending    []verifyTarget
+	Verify     verifyData
 }
 
 func TestAPersonCanAddALens(t *testing.T) {
@@ -113,4 +127,42 @@ func TestABrokenOverrideNamesItsFile(t *testing.T) {
 
 	_, err = prompt.Library{}.Render("missing", data{})
 	require.ErrorContains(t, err, `no prompt named "missing"`)
+}
+
+func TestVerifyAndVerifyingPrompts(t *testing.T) {
+	verifyingSubagent, err := prompt.Library{}.Render("verifying", data{
+		Worktree: "/tmp/wt",
+		Pending:  []verifyTarget{{ID: "k1", Path: "a.go", Line: 2}},
+	})
+	require.NoError(t, err)
+	require.Contains(t, verifyingSubagent, "Run prguide concern verify k1 and do what it says.")
+	require.NotContains(t, verifyingSubagent, "prguide concern verify --all")
+
+	verifyingHarness, err := prompt.Library{}.Render("verifying", data{
+		Verifier: "claude",
+		Worktree: "/tmp/wt",
+		Pending:  []verifyTarget{{ID: "k1", Path: "a.go", Line: 2}},
+	})
+	require.NoError(t, err)
+	require.Contains(t, verifyingHarness, "prguide concern verify --all")
+	require.Contains(t, verifyingHarness, "claude")
+
+	verifyText, err := prompt.Library{}.Render("verify", data{
+		Worktree: "/tmp/wt",
+		Verify: verifyData{
+			ID:       "k1",
+			Path:     "a.go",
+			Line:     2,
+			Side:     "new",
+			Kind:     "bug",
+			Severity: "high",
+			Claim:    "nil deref",
+			Hunk:     "@@ -1,2 +1,3 @@\n   2 +two",
+		},
+	})
+	require.NoError(t, err)
+	require.Contains(t, verifyText, "Verify concern k1")
+	require.Contains(t, verifyText, "nil deref")
+	require.Contains(t, verifyText, "prguide concern verdict k1 --confirmed")
+	require.Contains(t, verifyText, "Keep `/tmp/wt` clean.")
 }

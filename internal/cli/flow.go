@@ -44,7 +44,7 @@ func (a *App) contextCommand() *cobra.Command {
 			phase := effectivePhase(r)
 			if phase != review.Planning {
 				write(a.Stdout, "\nPhase: %s (%d steps, %d concerns, %d comments).\n",
-					phase, len(r.Steps), len(r.Concerns), len(r.Comments))
+					phase, len(r.Steps), len(r.ActiveConcerns()), len(r.Comments))
 			}
 			return a.printPhase(cmd.Context(), s, r)
 		},
@@ -82,6 +82,8 @@ func (a *App) printPhase(ctx context.Context, s *session, r *review.Review) erro
 			return nil
 		}
 		return s.say(a.Stdout, r, "concerns")
+	case review.Verifying:
+		return s.say(a.Stdout, r, "verifying")
 	case review.Drafting:
 		printConcerns(a.Stdout, r)
 		a.printVoice(ctx, s.folder.Workspace())
@@ -105,12 +107,16 @@ func (a *App) printPhase(ctx context.Context, s *session, r *review.Review) erro
 
 func printConcerns(w io.Writer, r *review.Review) {
 	write(w, "\n## Concerns\n\n")
-	if len(r.Concerns) == 0 {
+	active := r.ActiveConcerns()
+	if len(active) == 0 {
 		write(w, "No concerns.\n")
 		return
 	}
-	for _, c := range r.Concerns {
+	for _, c := range active {
 		write(w, "%s (step %d)\n", concernLine(c), c.Step)
+		if c.Confirmed() && c.Verification.Evidence != "" {
+			write(w, "  evidence: %s\n", c.Verification.Evidence)
+		}
 	}
 }
 
@@ -421,7 +427,7 @@ for a line on the old side of the diff.`,
 			}
 			if err := s.viewer.Navigate(ctx, file.Path, parsedSide, line); err != nil {
 				if r, loadErr := s.store.Load(); loadErr == nil && r.Current > 0 &&
-					(r.Phase == review.Reviewing || r.Phase == review.Drafting || r.Phase == review.Walkthrough) {
+					(r.Phase == review.Reviewing || r.Phase == review.Verifying || r.Phase == review.Drafting || r.Phase == review.Walkthrough) {
 					if step := r.StepAt(files, file.Path, parsedSide, line); step > 0 && step != r.Current {
 						return fmt.Errorf("%w (that line is in step %d; move there with `prguide step show %d`)", err, step, step)
 					}
