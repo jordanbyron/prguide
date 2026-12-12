@@ -65,15 +65,6 @@ func OpenSplit(ctx context.Context, rex Runner, pane Pane, split Split) (string,
 	return firstBlock(out)
 }
 
-// RunSplit opens pane beside the split's anchor and returns once its program
-// has exited.
-func RunSplit(ctx context.Context, rex Runner, pane Pane, split Split) error {
-	if _, err := rex.Run(ctx, "", "rex", splitArgs(pane, split, "--wait")...); err != nil {
-		return fmt.Errorf("running %s in a Rex pane: %w", pane.Label, err)
-	}
-	return nil
-}
-
 // Wait returns once the program in block has exited.
 func Wait(ctx context.Context, rex Runner, block string) {
 	// The exit status is the program's own, and a block that closed before
@@ -81,7 +72,7 @@ func Wait(ctx context.Context, rex Runner, block string) {
 	_, _ = rex.Run(ctx, "", "rex", "wait", block)
 }
 
-func splitArgs(pane Pane, split Split, flags ...string) []string {
+func splitArgs(pane Pane, split Split) []string {
 	args := []string{
 		"split", "--split=" + split.Direction, "--ratio", strconv.Itoa(split.Ratio),
 		"--label", pane.Label, "-c", pane.Dir, "--focus=" + strconv.FormatBool(split.Focus), "--json",
@@ -89,7 +80,6 @@ func splitArgs(pane Pane, split Split, flags ...string) []string {
 	if split.Anchor != "" {
 		args = append(args, "-b", split.Anchor)
 	}
-	args = append(args, flags...)
 	args = append(args, "--")
 	return append(args, pane.argv()...)
 }

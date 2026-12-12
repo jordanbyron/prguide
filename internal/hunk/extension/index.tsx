@@ -355,7 +355,7 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: Ext
     listComments("Comments to post", "✓", comments.filter((c) => c.approved));
     listComments(phase === "submitted" ? "Drafts left behind" : "Pending, held back until approved", "·", pending);
     if (pending.length > 0 && phase !== "submitted") {
-      addWrapped(`${key("approve")} on a comment approves it, or ask the guide.`, theme.muted);
+      addWrapped(`${key("approve")} approves a comment, ${key("dropComment")} drops it, or ask the guide.`, theme.muted);
     }
 
     if (phase === "wrapup") {
@@ -395,6 +395,7 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration }: Ext
       add(`${hunkKey("hunk.review.previousNote")} ${hunkKey("hunk.review.nextNote")} previous or next comment`, theme.muted);
       add(`${key("editComment")} edit or add a comment`, theme.muted);
       add(`${key("approve")} approve a comment, or hold it back`, theme.muted);
+      add(`${key("dropComment")} drop a comment`, theme.muted);
       add("z more of the file around a change", theme.muted);
       if (phase === "wrapup") add(`${key("editSummary")} edit the summary`, theme.muted);
       add(`${key("wrapUp")} ${phase === "wrapup" ? "post the review" : "wrap up"}`, theme.muted);
@@ -525,6 +526,18 @@ async function noteAtSelection(ctx: ExtensionCommandContext, wanted: (noteId: st
   return picked === null ? undefined : ordered[labels.indexOf(picked)];
 }
 
+/** The comment note the reviewer is pointing at, ignoring concerns on the same line. */
+async function commentNoteAtSelection(ctx: ExtensionCommandContext) {
+  // A concern often shares its line with the comment drafted from it.
+  const note = await noteAtSelection(ctx, (id) => snapshot.review?.comments.some((c) => c.noteId === id) ?? false);
+  if (note === undefined) return undefined;
+  if (!note) {
+    ctx.notify("Move to a comment first", "warning");
+    return undefined;
+  }
+  return note;
+}
+
 export default function registerGuide(hunk: HunkExtensionAPI) {
   if (!reviewDir) return;
 
@@ -573,14 +586,16 @@ export default function registerGuide(hunk: HunkExtensionAPI) {
   );
 
   hunk.registerCommand({ id: "approve", title: "Approve the comment, or hold it back", key: "Y" }, async (ctx) => {
-    // A concern often shares its line with the comment drafted from it.
-    const note = await noteAtSelection(ctx, (id) => snapshot.review?.comments.some((c) => c.noteId === id) ?? false);
-    if (note === undefined) return;
-    if (!note) {
-      ctx.notify("Move to a comment first", "warning");
-      return;
-    }
+    const note = await commentNoteAtSelection(ctx);
+    if (!note) return;
     const result = await runAndReport(ctx, ["comment", "approve", "--toggle", note.id]);
+    if (result.ok) ctx.notify(firstLine(result.message));
+  });
+
+  hunk.registerCommand({ id: "dropComment", title: "Drop the comment", key: "-" }, async (ctx) => {
+    const note = await commentNoteAtSelection(ctx);
+    if (!note) return;
+    const result = await runAndReport(ctx, ["comment", "rm", note.id]);
     if (result.ok) ctx.notify(firstLine(result.message));
   });
 
