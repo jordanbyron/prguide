@@ -25,3 +25,5 @@ Severity decides what the person meets first. `high` and `medium` show as soon a
 Write the note for the person, not the author, in one or two sentences.
 
 Verify before you file, and drop anything you cannot stand behind. Leave out formatting and anything a linter decides. A review with a few concerns that are all real is worth more than one with ten.
+
+Check any existing review threads from `prguide context` before filing. Skip points another reviewer already raised or the author already answered, unless a real bug remains open or the answer missed something important.

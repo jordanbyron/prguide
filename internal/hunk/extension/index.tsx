@@ -9,6 +9,7 @@ import { readFileSync, watch } from "node:fs";
 import { join } from "node:path";
 import { useEffect, useSyncExternalStore } from "react";
 import type {
+  AgentAnnotation,
   ExtensionCommandContext,
   ExtensionDiffFile,
   ExtensionPaneProps,
@@ -36,6 +37,23 @@ interface Anchored {
   noteId?: string;
 }
 
+interface ThreadComment {
+  author: string;
+  body: string;
+  createdAt?: string;
+}
+
+interface ReviewThread {
+  id: string;
+  path: string;
+  line?: number;
+  startLine?: number;
+  side?: "LEFT" | "RIGHT";
+  resolved?: boolean;
+  outdated?: boolean;
+  comments: ThreadComment[];
+}
+
 interface Review {
   pr: {
     number: number;
@@ -44,6 +62,7 @@ interface Review {
     checks?: { name: string; state: string }[];
     approvedBy?: string[];
     mergeable?: boolean;
+    threads?: ReviewThread[];
   };
   phase: "planning" | "walkthrough" | "wrapup" | "submitted";
   overview: string;
@@ -88,16 +107,53 @@ function useSnapshot() {
   );
 }
 
-function readReview() {
+function loadReview(): Review | null {
   try {
-    const review: Review = JSON.parse(readFileSync(join(reviewDir, "review.json"), "utf8"));
-    // Showing files whole lasts until the person leaves the step.
-    const stayed = review.phase === "walkthrough" && review.current === snapshot.wholeStep;
-    publish({ review, wholeStep: stayed ? snapshot.wholeStep : 0 });
+    return JSON.parse(readFileSync(join(reviewDir, "review.json"), "utf8")) as Review;
   } catch {
     // prguide replaces the file by rename, so a failed read is a review that
     // does not exist yet; the next change event reads it.
+    return null;
   }
+}
+
+function readReview() {
+  const review = loadReview();
+  if (!review) return;
+  // Showing files whole lasts until the person leaves the step.
+  const stayed = review.phase === "walkthrough" && review.current === snapshot.wholeStep;
+  publish({ review, wholeStep: stayed ? snapshot.wholeStep : 0 });
+}
+
+/** Turn an active GitHub review thread into a read-only inline Hunk annotation. */
+function threadAnnotation(thread: ReviewThread): AgentAnnotation | null {
+  if (thread.outdated || thread.resolved || !thread.line || thread.line <= 0 || thread.comments.length === 0) {
+    return null;
+  }
+  const [root, ...rest] = thread.comments;
+  const summary = root.body.trim();
+  if (!summary) return null;
+  const start =
+    thread.startLine && thread.startLine > 0 && thread.startLine < thread.line
+      ? thread.startLine
+      : thread.line;
+  const range: [number, number] = [start, thread.line];
+  const replies = rest
+    .map((reply) => ({ author: reply.author, body: reply.body.trim() }))
+    .filter((reply) => reply.body !== "");
+  const rationale =
+    replies.length > 0
+      ? `\n${replies.map((reply) => `@${reply.author}: ${reply.body}`).join("\n\n")}`
+      : undefined;
+  return {
+    id: `gh-thread:${thread.id}`,
+    ...(thread.side === "LEFT" ? { oldRange: range } : { newRange: range }),
+    author: `GitHub thread · @${root.author}`,
+    summary,
+    ...(rationale ? { rationale } : {}),
+    ...(root.createdAt ? { createdAt: root.createdAt } : {}),
+    editable: false,
+  };
 }
 
 function run(args: string[]): Promise<{ ok: boolean; message: string }> {
@@ -540,6 +596,31 @@ async function commentNoteAtSelection(ctx: ExtensionCommandContext) {
 
 export default function registerGuide(hunk: HunkExtensionAPI) {
   if (!reviewDir) return;
+
+  // Existing GitHub review threads render as read-only static annotations on
+  // the changeset, so Hunk never treats them as editable or postable notes.
+  hunk.transformChangeset((changeset) => {
+    const review = loadReview() ?? snapshot.review;
+    const threads = review?.pr.threads;
+    if (!threads?.length) return changeset;
+    const files = changeset.files.map((file) => {
+      const matching = threads
+        .filter((thread) => thread.path === file.path || (file.previousPath !== undefined && thread.path === file.previousPath))
+        .map(threadAnnotation)
+        .filter((annotation): annotation is AgentAnnotation => annotation !== null);
+      if (matching.length === 0) return file;
+      const ids = new Set(matching.map((annotation) => annotation.id));
+      const existing = (file.agent?.annotations ?? []).filter((annotation) => !ids.has(annotation.id));
+      return {
+        ...file,
+        agent: {
+          ...(file.agent ?? { path: file.path }),
+          annotations: [...existing, ...matching],
+        },
+      };
+    });
+    return { ...changeset, files };
+  });
 
   const placement = hunk.config.placement === "left" ? "left" : "right";
   hunk.registerPane({

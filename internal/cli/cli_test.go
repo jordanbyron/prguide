@@ -857,3 +857,143 @@ func TestCommentRmDropsByViewerNoteID(t *testing.T) {
 	require.Len(t, h.review().Concerns, 1)
 	require.Equal(t, []string{"six is unchecked"}, h.viewer.bodies())
 }
+
+func TestExistingThreadsReachBothRolesAndNeverGetPosted(t *testing.T) {
+	h := newHarness(t)
+	require.NotContains(t, h.must("", "context"), "## Existing review threads")
+
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.PR.Threads = []review.Thread{
+			{
+				ID: "t1", Path: "a.go", Line: 2, Side: diff.New,
+				Comments: []review.ThreadComment{
+					{Author: "ana", Body: "Should two be a constant?\nFirst line\nSecond line"},
+					{Author: "sam", Body: "Kept inline for now."},
+				},
+			},
+			{
+				ID: "t2", Path: "b.go", StartLine: 5, Line: 6, Side: diff.Old, Resolved: true,
+				Comments: []review.ThreadComment{
+					{Author: "bo", Body: "Why remove five?"},
+					{Author: "sam", Body: "Replaced by six."},
+				},
+			},
+			{
+				ID: "t3", Path: "old.go", Line: 19, Side: diff.New, Outdated: true,
+				Comments: []review.ThreadComment{
+					{Author: "ana", Body: "Typo in comment."},
+				},
+			},
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	for _, args := range [][]string{{"context"}, {"context", "--role", "reviewer"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			out := h.must("", args...)
+			require.Contains(t, out, "## Existing review threads")
+			require.Contains(t, out, "- `a.go:2`")
+			require.Contains(t, out, "  - @ana: Should two be a constant?\n    First line\n    Second line")
+			require.Contains(t, out, "  - @sam: Kept inline for now.")
+			require.Contains(t, out, "- `b.go:5-6 (old)` [resolved]")
+			require.Contains(t, out, "  - @bo: Why remove five?")
+			require.Contains(t, out, "- `old.go:19` [outdated]")
+			require.Contains(t, out, "  - @ana: Typo in comment.")
+		})
+	}
+
+	require.Contains(t, h.must("", "context", "--role", "reviewer"), "existing review threads")
+	planOut := h.must(plan, "plan", "set")
+	require.Contains(t, planOut, "existing review threads")
+	require.Contains(t, planOut, "existing review thread already settled")
+
+	// Existing threads are never adopted by sync or submitted with the review.
+	h.must("", "sync")
+	require.Empty(t, h.review().Comments)
+	h.must("Looks good.", "summary", "set")
+	sub := h.must("", "submit", "--event", "comment", "--dry-run")
+	require.NotContains(t, sub, "Should two be a constant?")
+	require.NotContains(t, sub, "Why remove five?")
+	require.NotContains(t, sub, "Typo in comment.")
+}
+
+type startRunner struct {
+	root        string
+	threadsJSON string
+}
+
+func (s *startRunner) Run(_ context.Context, _, name string, args ...string) ([]byte, error) {
+	switch {
+	case name == "git" && args[0] == "rev-parse":
+		return []byte(filepath.Join(s.root, ".git")), nil
+	case name == "git" && args[0] == "remote":
+		return []byte("git@github.com:acme/widgets.git\n"), nil
+	case name == "git" && (args[0] == "fetch" || args[0] == "worktree" || args[0] == "checkout"):
+		return nil, nil
+	case name == "git" && args[0] == "merge-base":
+		return []byte("base123\n"), nil
+	case name == "git" && args[0] == "-c":
+		return []byte(patch), nil
+	case name == "gh" && args[0] == "pr":
+		return []byte(`{"number":9,"title":"Fix it","url":"https://github.com/acme/widgets/pull/9",
+			"baseRefName":"main","headRefName":"fix","headRefOid":"abc123","author":{"login":"sam"}}`), nil
+	case name == "gh" && args[0] == "api" && args[1] == "graphql":
+		return []byte(s.threadsJSON), nil
+	}
+	return nil, fmt.Errorf("%s %v is not scripted", name, args)
+}
+
+func (s *startRunner) RunInput(ctx context.Context, dir string, _ []byte, name string, args ...string) ([]byte, error) {
+	return s.Run(ctx, dir, name, args...)
+}
+
+func TestStartFetchesAndPersistsExistingThreads(t *testing.T) {
+	root := t.TempDir()
+	runner := &startRunner{
+		root: root,
+		threadsJSON: `{"data":{"repository":{"pullRequest":{"reviewThreads":{
+			"pageInfo":{"hasNextPage":false,"endCursor":""},
+			"nodes":[{"id":"t1","path":"a.go","line":2,"diffSide":"RIGHT","isResolved":false,"isOutdated":false,
+				"comments":{"nodes":[{"author":{"login":"ana"},"body":"Initial note","createdAt":"2026-04-01T10:00:00Z"}]}}]
+		}}}}}`,
+	}
+	runStart := func() {
+		var out bytes.Buffer
+		app := &cli.App{
+			Run:    runner,
+			Getenv: func(k string) string { return map[string]string{"XDG_CONFIG_HOME": t.TempDir()}[k] },
+			Dir:    root, Self: "/usr/local/bin/prguide",
+			Stdin: strings.NewReader(""), Stdout: &out, Stderr: &out,
+			IsTerminal: func() bool { return false },
+		}
+		cmd := app.Command()
+		cmd.SetArgs([]string{"start", "9", "--no-launch"})
+		require.NoError(t, cmd.ExecuteContext(context.Background()), out.String())
+	}
+
+	runStart()
+	store := review.Store{Dir: filepath.Join(root, ".prguide", "reviews", "9")}
+	saved, err := store.Load()
+	require.NoError(t, err)
+	require.Equal(t, []review.Thread{{
+		ID: "t1", Path: "a.go", Line: 2, Side: diff.New,
+		Comments: []review.ThreadComment{{Author: "ana", Body: "Initial note", CreatedAt: "2026-04-01T10:00:00Z"}},
+	}}, saved.PR.Threads)
+
+	// Resuming refreshes existing threads on the saved review.
+	runner.threadsJSON = `{"data":{"repository":{"pullRequest":{"reviewThreads":{
+		"pageInfo":{"hasNextPage":false,"endCursor":""},
+		"nodes":[{"id":"t1","path":"a.go","line":2,"diffSide":"RIGHT","isResolved":true,"isOutdated":false,
+			"comments":{"nodes":[
+				{"author":{"login":"ana"},"body":"Initial note","createdAt":"2026-04-01T10:00:00Z"},
+				{"author":{"login":"sam"},"body":"Answered.","createdAt":"2026-04-01T10:10:00Z"}
+			]}}]
+	}}}}}`
+	runStart()
+	saved, err = store.Load()
+	require.NoError(t, err)
+	require.Len(t, saved.PR.Threads, 1)
+	require.True(t, saved.PR.Threads[0].Resolved)
+	require.Len(t, saved.PR.Threads[0].Comments, 2)
+}

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/jordanbyron/prguide/internal/diff"
 	"github.com/jordanbyron/prguide/internal/review"
 )
 
@@ -122,6 +123,170 @@ func Stand(ctx context.Context, gh Runner, dir string, pr review.PullRequest) (r
 		return review.Standing{}, fmt.Errorf("reading the checks and approvals: %w", err)
 	}
 	return raw.read(), nil
+}
+
+const reviewThreadsQuery = `query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          path
+          line
+          originalLine
+          startLine
+          originalStartLine
+          diffSide
+          isResolved
+          isOutdated
+          comments(first: 100) {
+            nodes {
+              author { login }
+              body
+              createdAt
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+type reviewThreadNode struct {
+	ID                string
+	Path              string
+	Line              *int
+	OriginalLine      *int
+	StartLine         *int
+	OriginalStartLine *int
+	DiffSide          string
+	IsResolved        bool
+	IsOutdated        bool
+	Comments          struct {
+		Nodes []struct {
+			Author    *struct{ Login string }
+			Body      string
+			CreatedAt string
+		}
+	}
+}
+
+// Threads reads existing inline review threads on pr from GitHub, including
+// replies and outdated or resolved threads.
+func Threads(ctx context.Context, gh Runner, dir string, pr review.PullRequest) ([]review.Thread, error) {
+	owner, repo, ok := strings.Cut(pr.Repo, "/")
+	if !ok || owner == "" || repo == "" {
+		return nil, fmt.Errorf("reading the review threads: %q is not owner/repo", pr.Repo)
+	}
+	var threads []review.Thread
+	var after string
+	for {
+		args := []string{
+			"api", "graphql",
+			"-f", "query=" + reviewThreadsQuery,
+			"-f", "owner=" + owner,
+			"-f", "repo=" + repo,
+			"-F", fmt.Sprintf("number=%d", pr.Number),
+		}
+		if after != "" {
+			args = append(args, "-f", "after="+after)
+		}
+		out, err := gh.Run(ctx, dir, "gh", args...)
+		if err != nil {
+			return nil, fmt.Errorf("reading the review threads: %w", err)
+		}
+		var resp struct {
+			Data struct {
+				Repository struct {
+					PullRequest struct {
+						ReviewThreads struct {
+							PageInfo struct {
+								HasNextPage bool
+								EndCursor   string
+							}
+							Nodes []reviewThreadNode
+						}
+					}
+				}
+			}
+			Errors []struct {
+				Message string
+			}
+		}
+		if err := json.Unmarshal(out, &resp); err != nil {
+			return nil, fmt.Errorf("reading the review threads: %w", err)
+		}
+		if len(resp.Errors) > 0 {
+			return nil, fmt.Errorf("reading the review threads: %s", resp.Errors[0].Message)
+		}
+		page := resp.Data.Repository.PullRequest.ReviewThreads
+		for _, node := range page.Nodes {
+			if thread, ok := parseThread(node); ok {
+				threads = append(threads, thread)
+			}
+		}
+		if !page.PageInfo.HasNextPage || page.PageInfo.EndCursor == "" {
+			break
+		}
+		after = page.PageInfo.EndCursor
+	}
+	return threads, nil
+}
+
+func parseThread(node reviewThreadNode) (review.Thread, bool) {
+	comments := make([]review.ThreadComment, 0, len(node.Comments.Nodes))
+	for _, c := range node.Comments.Nodes {
+		body := strings.TrimSpace(c.Body)
+		if body == "" {
+			continue
+		}
+		author := "ghost"
+		if c.Author != nil && c.Author.Login != "" {
+			author = c.Author.Login
+		}
+		comments = append(comments, review.ThreadComment{
+			Author:    author,
+			Body:      body,
+			CreatedAt: c.CreatedAt,
+		})
+	}
+	if len(comments) == 0 {
+		return review.Thread{}, false
+	}
+	side := diff.New
+	if node.DiffSide == string(diff.Old) {
+		side = diff.Old
+	}
+	outdated := node.IsOutdated
+	var line, startLine int
+	if node.Line != nil && *node.Line > 0 {
+		line = *node.Line
+		if node.StartLine != nil && *node.StartLine > 0 && *node.StartLine < line {
+			startLine = *node.StartLine
+		}
+	} else {
+		outdated = true
+		if node.OriginalLine != nil && *node.OriginalLine > 0 {
+			line = *node.OriginalLine
+			if node.OriginalStartLine != nil && *node.OriginalStartLine > 0 && *node.OriginalStartLine < line {
+				startLine = *node.OriginalStartLine
+			}
+		}
+	}
+	return review.Thread{
+		ID:        node.ID,
+		Path:      node.Path,
+		Line:      line,
+		StartLine: startLine,
+		Side:      side,
+		Resolved:  node.IsResolved,
+		Outdated:  outdated,
+		Comments:  comments,
+	}, true
 }
 
 func repoOf(prURL string) (string, error) {

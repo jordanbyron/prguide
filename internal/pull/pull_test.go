@@ -15,12 +15,20 @@ import (
 
 type fakeGH struct {
 	out   string
+	outs  []string
 	args  []string
+	calls [][]string
 	stdin []byte
 }
 
 func (f *fakeGH) Run(_ context.Context, _, _ string, args ...string) ([]byte, error) {
 	f.args = args
+	f.calls = append(f.calls, args)
+	if len(f.outs) > 0 {
+		out := f.outs[0]
+		f.outs = f.outs[1:]
+		return []byte(out), nil
+	}
 	return []byte(f.out), nil
 }
 
@@ -129,4 +137,111 @@ func TestPost(t *testing.T) {
 	var sent pull.Submission
 	require.NoError(t, json.Unmarshal(gh.stdin, &sent))
 	require.Equal(t, sub, sent)
+}
+
+func TestThreads(t *testing.T) {
+	page1 := `{"data":{"repository":{"pullRequest":{"reviewThreads":{
+		"pageInfo":{"hasNextPage":true,"endCursor":"cursor-1"},
+		"nodes":[
+			{
+				"id":"t1","path":"a.go","line":12,"startLine":10,"diffSide":"RIGHT",
+				"isResolved":false,"isOutdated":false,
+				"comments":{"nodes":[
+					{"author":{"login":"ana"},"body":"  Should we guard nil? ","createdAt":"2026-04-01T10:00:00Z"},
+					{"author":{"login":"sam"},"body":"Done in the next commit.","createdAt":"2026-04-01T10:05:00Z"}
+				]}
+			},
+			{
+				"id":"t2","path":"old.go","line":null,"originalLine":7,"originalStartLine":5,"diffSide":"LEFT",
+				"isResolved":false,"isOutdated":true,
+				"comments":{"nodes":[
+					{"author":null,"body":"Why drop this?","createdAt":"2026-04-01T09:00:00Z"}
+				]}
+			},
+			{
+				"id":"t-empty","path":"a.go","line":2,"diffSide":"RIGHT",
+				"isResolved":false,"isOutdated":false,
+				"comments":{"nodes":[{"author":{"login":"ana"},"body":"   "}]}
+			}
+		]
+	}}}}}`
+	page2 := `{"data":{"repository":{"pullRequest":{"reviewThreads":{
+		"pageInfo":{"hasNextPage":false,"endCursor":""},
+		"nodes":[
+			{
+				"id":"t3","path":"b.go","line":6,"diffSide":"RIGHT",
+				"isResolved":true,"isOutdated":false,
+				"comments":{"nodes":[
+					{"author":{"login":"bo"},"body":"Looks good now.","createdAt":"2026-04-01T11:00:00Z"}
+				]}
+			}
+		]
+	}}}}}`
+
+	gh := &fakeGH{outs: []string{page1, page2}}
+	pr := review.PullRequest{Repo: "acme/widgets", Number: 42}
+	got, err := pull.Threads(context.Background(), gh, "", pr)
+	require.NoError(t, err)
+	require.Equal(t, []review.Thread{
+		{
+			ID: "t1", Path: "a.go", Line: 12, StartLine: 10, Side: diff.New,
+			Comments: []review.ThreadComment{
+				{Author: "ana", Body: "Should we guard nil?", CreatedAt: "2026-04-01T10:00:00Z"},
+				{Author: "sam", Body: "Done in the next commit.", CreatedAt: "2026-04-01T10:05:00Z"},
+			},
+		},
+		{
+			ID: "t2", Path: "old.go", Line: 7, StartLine: 5, Side: diff.Old, Outdated: true,
+			Comments: []review.ThreadComment{
+				{Author: "ghost", Body: "Why drop this?", CreatedAt: "2026-04-01T09:00:00Z"},
+			},
+		},
+		{
+			ID: "t3", Path: "b.go", Line: 6, Side: diff.New, Resolved: true,
+			Comments: []review.ThreadComment{
+				{Author: "bo", Body: "Looks good now.", CreatedAt: "2026-04-01T11:00:00Z"},
+			},
+		},
+	}, got)
+	require.Len(t, gh.calls, 2)
+	require.Contains(t, gh.calls[0], "owner=acme")
+	require.Contains(t, gh.calls[0], "repo=widgets")
+	require.Contains(t, gh.calls[0], "number=42")
+	require.Contains(t, gh.calls[1], "after=cursor-1")
+}
+
+func TestThreadsErrors(t *testing.T) {
+	cases := []struct {
+		name    string
+		repo    string
+		out     string
+		wantErr string
+	}{
+		{"bad repo", "not-a-repo", "", "is not owner/repo"},
+		{"graphql error", "acme/widgets", `{"errors":[{"message":"Could not resolve to a PullRequest"}]}`, "Could not resolve to a PullRequest"},
+		{"bad json", "acme/widgets", "{", "reading the review threads"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gh := &fakeGH{out: tc.out}
+			_, err := pull.Threads(context.Background(), gh, "", review.PullRequest{Repo: tc.repo, Number: 42})
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestNewSubmissionNeverIncludesExistingThreads(t *testing.T) {
+	r := reviewed()
+	r.PR.Threads = []review.Thread{
+		{
+			ID: "t1", Path: "a.go", Line: 9, Side: diff.New,
+			Comments: []review.ThreadComment{{Author: "ana", Body: "existing GitHub comment"}},
+		},
+	}
+	sub, err := pull.NewSubmission(r, "comment", "")
+	require.NoError(t, err)
+	require.Len(t, sub.Comments, 2)
+	for _, c := range sub.Comments {
+		require.NotContains(t, c.Body, "existing GitHub comment")
+	}
 }

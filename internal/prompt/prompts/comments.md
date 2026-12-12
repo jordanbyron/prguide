@@ -8,7 +8,7 @@ List the concerns with `prguide concern list`. For each one worth raising with t
 
 A `question` concern becomes a question to the author, asked plainly. A `design` concern becomes a suggestion with its reason, and a low one is best marked as a nit the author is free to skip.
 
-Not every concern becomes a comment. Skip the ones the code turns out to handle, and remove a concern you have shown to be wrong with `prguide concern rm ID`.
+Not every concern becomes a comment. Skip the ones the code turns out to handle or that an existing review thread already settled, and remove a concern you have shown to be wrong with `prguide concern rm ID`.
 
 Write each comment as the person would. Run `prguide voice` and read what it prints: their own description of how they write, when they have one, and comments they have posted before. Match their length, tone, punctuation and how directly they ask for a change. When there is nothing to go on, be brief, specific and kind: say what the problem is, why it matters, and suggest a fix when you have one.
 
