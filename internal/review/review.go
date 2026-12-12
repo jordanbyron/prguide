@@ -17,10 +17,18 @@ type Phase string
 // The phases, in the order a review moves through them.
 const (
 	Planning    Phase = "planning"
+	Reviewing   Phase = "reviewing"
+	Drafting    Phase = "drafting"
 	Walkthrough Phase = "walkthrough"
 	WrapUp      Phase = "wrapup"
 	Submitted   Phase = "submitted"
 )
+
+// InPrep reports whether the agents are still preparing the review before the
+// walkthrough begins.
+func (p Phase) InPrep() bool {
+	return p == Planning || p == Reviewing || p == Drafting
+}
 
 // Review is everything saved about one guided review.
 type Review struct {
@@ -323,13 +331,71 @@ func (r *Review) SetPlan(plan Plan, files []diff.File) error {
 	r.Steps = steps
 	r.Current = 0
 	r.Nits = false
-	r.Phase = Walkthrough
+	switch r.Phase {
+	case "", Planning, Reviewing:
+		r.Phase = Reviewing
+	case WrapUp:
+		r.Phase = Walkthrough
+	}
 	for i, c := range r.Concerns {
 		r.Concerns[i].Step = r.StepAt(files, c.Path, c.Side, c.Line)
 	}
 	for i, c := range r.Comments {
 		r.Comments[i].Step = r.StepAt(files, c.Path, c.Side, c.Line)
 	}
+	return nil
+}
+
+// FinishReviewing moves a review from reviewing to drafting once all concerns
+// have been filed. Calling it once drafting or walkthrough has begun is a
+// no-op.
+func (r *Review) FinishReviewing() error {
+	if r.Phase == Submitted {
+		return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
+	}
+	if r.Phase == Planning || len(r.Steps) == 0 {
+		return fmt.Errorf("the review has no plan yet")
+	}
+	if r.Phase == Reviewing {
+		r.Phase = Drafting
+	}
+	return nil
+}
+
+// FinishDrafting moves a review from drafting to walkthrough once the initial
+// comments are ready for the person to read. Calling it when already in the
+// walkthrough is a no-op.
+func (r *Review) FinishDrafting() error {
+	if r.Phase == Submitted {
+		return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
+	}
+	if r.Phase == Planning || len(r.Steps) == 0 {
+		return fmt.Errorf("the review has no plan yet")
+	}
+	switch r.Phase {
+	case Reviewing:
+		if r.Reviewer.Harness != "" && !r.Reviewer.Done {
+			return fmt.Errorf("%s is still reviewing: wait for it with `prguide concern list --wait`", r.Reviewer.Harness)
+		}
+		return fmt.Errorf("finish looking for concerns first")
+	case WrapUp:
+		return fmt.Errorf("the review is already wrapping up")
+	case Drafting:
+		r.Phase = Walkthrough
+	}
+	return nil
+}
+
+// StartWrapUp moves the review to the wrap-up phase where the summary is
+// written and the person decides how to submit.
+func (r *Review) StartWrapUp() error {
+	if len(r.Steps) == 0 {
+		return fmt.Errorf("the review has no plan yet")
+	}
+	if r.Phase == Submitted {
+		return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
+	}
+	r.Phase = WrapUp
 	return nil
 }
 
@@ -614,12 +680,17 @@ func (r *Review) RemoveComment(id string) (Comment, error) {
 	return removed, nil
 }
 
+// browsing reports whether the review has steps the person can move through.
+func (r *Review) browsing() bool {
+	return r.Phase == Reviewing || r.Phase == Drafting || r.Phase == Walkthrough
+}
+
 // ShowsConcern reports whether a concern belongs on screen now. A concern
 // shows only during its own step, so the person meets a few at a time and
 // the overview stays clear.
 // A nit stays folded away until the person asks for the step's nits.
 func (r *Review) ShowsConcern(c Concern) bool {
-	return r.Phase == Walkthrough && r.Current > 0 && c.Step == r.Current && (r.Nits || !c.Nit())
+	return r.browsing() && r.Current > 0 && c.Step == r.Current && (r.Nits || !c.Nit())
 }
 
 // Nit reports whether the concern is minor enough to fold away.
@@ -635,7 +706,7 @@ func (r *Review) ShowsComment(c Comment) bool {
 	case r.Phase == WrapUp || r.Phase == Submitted, c.Author == "user":
 		return true
 	default:
-		return r.Phase == Walkthrough && r.Current > 0 && c.Step == r.Current
+		return r.browsing() && r.Current > 0 && c.Step == r.Current
 	}
 }
 

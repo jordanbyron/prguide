@@ -64,6 +64,10 @@ func Of(r *review.Review) Record {
 	switch r.Phase {
 	case review.Planning:
 		rec.State, rec.Msg = Working, "Planning the walkthrough"
+	case review.Reviewing:
+		rec.State, rec.Msg = Working, "Looking for concerns"
+	case review.Drafting:
+		rec.State, rec.Msg = Working, "Drafting comments"
 	case review.WrapUp:
 		if strings.TrimSpace(r.Summary) == "" {
 			rec.State, rec.Msg = Working, "Writing the summary"

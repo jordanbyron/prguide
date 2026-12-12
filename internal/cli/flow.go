@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,7 +18,7 @@ func (a *App) contextCommand() *cobra.Command {
 	var role string
 	cmd := &cobra.Command{
 		Use:   "context",
-		Short: "Print the pull request, its changed files and what to do first",
+		Short: "Print the pull request, its changed files and what to do next",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			s, err := a.open(cmd.Context())
@@ -34,23 +35,94 @@ func (a *App) contextCommand() *cobra.Command {
 			}
 			printPullRequest(a.Stdout, r, files, s.folder.Diff())
 			if role == "reviewer" {
-				if err := s.say(a.Stdout, r, "concerns"); err != nil {
-					return err
+				if r.Reviewer.Done {
+					write(a.Stdout, "\nYou already finished filing concerns (%d recorded).\n", len(r.Concerns))
+					return nil
 				}
-				write(a.Stdout, "\nWhen you have filed every concern, run `prguide concern done`.\n")
-				return nil
+				return s.say(a.Stdout, r, "concerns")
 			}
-			if len(r.Steps) > 0 {
-				write(a.Stdout, "\nThis review is already under way: %d steps, %d concerns, %d comments, phase %s.\n"+
-					"See it with `prguide status` and carry on from where it stands.\n",
-					len(r.Steps), len(r.Concerns), len(r.Comments), r.Phase)
-				return nil
+			phase := effectivePhase(r)
+			if phase != review.Planning {
+				write(a.Stdout, "\nPhase: %s (%d steps, %d concerns, %d comments).\n",
+					phase, len(r.Steps), len(r.Concerns), len(r.Comments))
 			}
-			return s.say(a.Stdout, r, "plan")
+			return a.printPhase(cmd.Context(), s, r)
 		},
 	}
 	cmd.Flags().StringVar(&role, "role", "guide", "who is asking: guide or reviewer")
 	return cmd
+}
+
+func effectivePhase(r *review.Review) review.Phase {
+	if r.Phase != "" {
+		return r.Phase
+	}
+	if len(r.Steps) == 0 {
+		return review.Planning
+	}
+	return review.Walkthrough
+}
+
+// printPhase prints the just-in-time inputs and prompt for r's current phase.
+// Phase completion commands and `prguide context` both call this, so entering
+// a phase and resuming inside it hand the agent the same instructions.
+func (a *App) printPhase(ctx context.Context, s *session, r *review.Review) error {
+	switch effectivePhase(r) {
+	case review.Planning:
+		return s.say(a.Stdout, r, "plan")
+	case review.Reviewing:
+		if r.Reviewer.Harness != "" {
+			if r.Reviewer.Done {
+				write(a.Stdout, "\n%s has finished reviewing the code. Read its concerns and move on to drafting:\n\n    prguide concern list --wait\n",
+					r.Reviewer.Harness)
+				return nil
+			}
+			write(a.Stdout, "\n%s is reviewing the code in another pane. Wait for it to finish:\n\n    prguide concern list --wait\n",
+				r.Reviewer.Harness)
+			return nil
+		}
+		return s.say(a.Stdout, r, "concerns")
+	case review.Drafting:
+		printConcerns(a.Stdout, r)
+		a.printVoice(ctx, s.folder.Workspace())
+		return s.say(a.Stdout, r, "comments")
+	case review.Walkthrough:
+		return s.say(a.Stdout, r, "walkthrough")
+	case review.WrapUp:
+		approved := r.Approved()
+		write(a.Stdout, "\nWrapping up #%d: %d comments approved to post, %d pending.\n",
+			r.PR.Number, len(approved), len(r.Comments)-len(approved))
+		printApprovedComments(a.Stdout, approved)
+		a.printVoice(ctx, s.folder.Workspace())
+		return s.say(a.Stdout, r, "wrapup")
+	case review.Submitted:
+		write(a.Stdout, "\nThis review was already submitted (%s): %s\n", r.Event, r.ReviewURL)
+		return nil
+	default:
+		return s.say(a.Stdout, r, "walkthrough")
+	}
+}
+
+func printConcerns(w io.Writer, r *review.Review) {
+	write(w, "\n## Concerns\n\n")
+	if len(r.Concerns) == 0 {
+		write(w, "No concerns.\n")
+		return
+	}
+	for _, c := range r.Concerns {
+		write(w, "%s (step %d)\n", concernLine(c), c.Step)
+	}
+}
+
+func printApprovedComments(w io.Writer, approved []review.Comment) {
+	if len(approved) == 0 {
+		write(w, "\n## Approved comments\n\nNone. No inline comments will be posted.\n")
+		return
+	}
+	write(w, "\n## Approved comments\n")
+	for _, c := range approved {
+		write(w, "\n%s\n", commentLine(c))
+	}
 }
 
 func printPullRequest(w io.Writer, r *review.Review, files []diff.File, diffPath string) {
@@ -173,11 +245,9 @@ func (a *App) planCommand() *cobra.Command {
 				}
 				write(a.Stdout, "Save the plan again if any of them belongs in a step of yours.\n")
 			}
-			if r.Reviewer.Harness == "" {
-				return s.say(a.Stdout, r, "concerns", "comments")
+			if r.Phase == review.Reviewing {
+				return a.printPhase(cmd.Context(), s, r)
 			}
-			write(a.Stdout, "\n%s is reviewing the code in another pane. Wait for it to finish:\n\n    prguide concern list --wait\n",
-				r.Reviewer.Harness)
 			return nil
 		},
 	}, &cobra.Command{
@@ -350,7 +420,8 @@ for a line on the old side of the diff.`,
 				return fmt.Errorf("%s is a binary file", file.Path)
 			}
 			if err := s.viewer.Navigate(ctx, file.Path, parsedSide, line); err != nil {
-				if r, loadErr := s.store.Load(); loadErr == nil && r.Phase == review.Walkthrough && r.Current > 0 {
+				if r, loadErr := s.store.Load(); loadErr == nil && r.Current > 0 &&
+					(r.Phase == review.Reviewing || r.Phase == review.Drafting || r.Phase == review.Walkthrough) {
 					if step := r.StepAt(files, file.Path, parsedSide, line); step > 0 && step != r.Current {
 						return fmt.Errorf("%w (that line is in step %d; move there with `prguide step show %d`)", err, step, step)
 					}

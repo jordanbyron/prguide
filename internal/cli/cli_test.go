@@ -141,8 +141,10 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), ".prguide", "reviews", "7")
+	root := filepath.Join(t.TempDir(), ".prguide")
+	dir := filepath.Join(root, "reviews", "7")
 	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "voice.md"), []byte("Review comments sam posted on recent pull requests:\n\n---\n\nCould this be simpler?\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "pr.diff"), []byte(patch), 0o644))
 	require.NoError(t, review.Store{Dir: dir}.Create(&review.Review{
 		PR:    review.PullRequest{Repo: "acme/widgets", Number: 7, Title: "Add two", Author: "sam", HeadSHA: "abc"},
@@ -192,25 +194,46 @@ const plan = `{"overview":"Adds two and six.","steps":[
 func TestTheGuidesPathThroughAReview(t *testing.T) {
 	h := newHarness(t)
 
-	require.Contains(t, h.must("", "context"), "## Plan the walkthrough")
+	ctxOut := h.must("", "context")
+	require.Contains(t, ctxOut, "## Plan the walkthrough")
+	require.NotContains(t, ctxOut, "## Look for concerns")
+	require.NotContains(t, ctxOut, "## Draft the review comments")
 
 	out := h.must(`{"overview":"o","steps":[{"title":"Two","description":"d","changes":[{"path":"a.go"}]}]}`, "plan", "set")
 	require.Contains(t, out, "Saved the plan: 2 steps")
 	require.Contains(t, out, "\"Everything else\":\n  - b.go\n")
+	require.Equal(t, review.Reviewing, h.review().Phase)
 
 	out = h.must(plan, "plan", "set")
 	require.NotContains(t, out, "Everything else")
 	require.Contains(t, out, "## Look for concerns")
-	require.Contains(t, out, "## Draft the review comments")
+	require.Contains(t, out, "prguide concern done")
+	require.NotContains(t, out, "## Draft the review comments")
+	require.Equal(t, review.Reviewing, h.review().Phase)
 
 	h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--severity", "high", "--note", "six is unchecked")
+	_, err := h.run("", "comment", "done")
+	require.ErrorContains(t, err, "finish looking for concerns first")
+
+	out = h.must("", "concern", "done")
+	require.Equal(t, review.Drafting, h.review().Phase)
+	require.Contains(t, out, "six is unchecked")
+	require.Contains(t, out, "Could this be simpler?")
+	require.Contains(t, out, "## Draft the review comments")
+	require.Contains(t, out, "prguide comment done")
+	require.NotContains(t, out, "## Look for concerns")
+
 	h.must("needs a test", "comment", "add", "--file", "b.go", "--line", "6")
 	require.Empty(t, h.viewer.bodies(), "the overview shows no notes")
 
-	_, err := h.run("x", "comment", "add", "--file", "missing.go", "--line", "40")
+	_, err = h.run("x", "comment", "add", "--file", "missing.go", "--line", "40")
 	require.ErrorContains(t, err, "missing.go is not in the diff")
 
 	h.must("needs a test, please", "comment", "set", "c2")
+
+	out = h.must("", "comment", "done")
+	require.Equal(t, review.Walkthrough, h.review().Phase)
+	require.Contains(t, out, "## Walkthrough")
 
 	require.Contains(t, h.must("", "step", "show", "next"), "Step 1 of 2: Two")
 	require.Empty(t, h.viewer.bodies(), "step 1 has no notes of its own")
@@ -220,7 +243,12 @@ func TestTheGuidesPathThroughAReview(t *testing.T) {
 	require.Empty(t, h.viewer.bodies())
 	require.Len(t, h.review().Comments, 1, "a hidden comment is kept")
 
-	require.Contains(t, h.must("", "wrapup"), "## Write the summary")
+	h.must("", "comment", "approve", "c2")
+	wrapOut := h.must("", "wrapup")
+	require.Contains(t, wrapOut, "## Approved comments")
+	require.Contains(t, wrapOut, "c2 (agent, approved) b.go:6  needs a test, please")
+	require.Contains(t, wrapOut, "Could this be simpler?")
+	require.Contains(t, wrapOut, "## Write the summary")
 	require.Equal(t, []string{"needs a test, please"}, h.viewer.bodies(), "the wrap-up shows what will be posted")
 	h.must("Mostly good.", "summary", "set")
 	r := h.review()
@@ -237,18 +265,36 @@ func TestTheGuideWaitsForASeparateReviewer(t *testing.T) {
 	require.NoError(t, err)
 
 	out := h.must(plan, "plan", "set")
+	require.Equal(t, review.Reviewing, h.review().Phase)
 	require.Contains(t, out, "prguide concern list --wait")
 	require.NotContains(t, out, "## Look for concerns")
+	require.NotContains(t, out, "## Draft the review comments")
 
-	require.Contains(t, h.must("", "context", "--role", "reviewer"), "## Look for concerns")
+	reviewerCtx := h.must("", "context", "--role", "reviewer")
+	require.Contains(t, reviewerCtx, "## Look for concerns")
+	require.Contains(t, reviewerCtx, "prguide concern done")
 	h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--note", "two is wrong")
 	require.Equal(t, "codex", h.review().Concerns[0].Source)
 	require.Contains(t, h.must("", "concern", "list"), "codex is still reviewing")
 
-	h.must("", "concern", "done")
+	_, err = h.run("", "comment", "done")
+	require.ErrorContains(t, err, "codex is still reviewing")
+
+	doneOut := h.must("", "concern", "done")
+	require.Contains(t, doneOut, "You are finished.")
+	require.NotContains(t, doneOut, "## Draft the review comments")
+	require.True(t, h.review().Reviewer.Done)
+	require.Equal(t, review.Reviewing, h.review().Phase)
+
 	out = h.must("", "concern", "list", "--wait")
+	require.Equal(t, review.Drafting, h.review().Phase)
 	require.Contains(t, out, "two is wrong")
+	require.Contains(t, out, "Could this be simpler?")
 	require.Contains(t, out, "## Draft the review comments")
+
+	out = h.must("", "comment", "done")
+	require.Equal(t, review.Walkthrough, h.review().Phase)
+	require.Contains(t, out, "## Walkthrough")
 }
 
 func TestSyncAdoptsNotesWrittenInTheViewer(t *testing.T) {
@@ -321,7 +367,7 @@ func TestOnlyThePersonSubmits(t *testing.T) {
 	h.offline = true
 	_, err = h.run("n\n", "submit", "--event", "approve")
 	require.ErrorContains(t, err, "not submitted")
-	require.Equal(t, review.Walkthrough, h.review().Phase)
+	require.Equal(t, review.Reviewing, h.review().Phase)
 
 	out := h.must("", "submit", "--event", "comment", "--dry-run")
 	require.Contains(t, out, `"event": "COMMENT"`)
@@ -1012,7 +1058,8 @@ func TestExistingThreadsReachBothRolesAndNeverGetPosted(t *testing.T) {
 	require.Contains(t, h.must("", "context", "--role", "reviewer"), "existing review threads")
 	planOut := h.must(plan, "plan", "set")
 	require.Contains(t, planOut, "existing review threads")
-	require.Contains(t, planOut, "existing review thread already settled")
+	draftOut := h.must("", "concern", "done")
+	require.Contains(t, draftOut, "existing review thread already settled")
 
 	// Existing threads are never adopted by sync or submitted with the review.
 	h.must("", "sync")
@@ -1296,4 +1343,194 @@ func TestPlanSupportsStructuredStepContext(t *testing.T) {
 	require.Contains(t, h.must("", "step", "show", "1"), "Called from: cmd/main.go\n")
 	require.Contains(t, h.must("", "plan", "show"), "Called from: cmd/main.go\n")
 	require.Empty(t, h.review().Steps[1].Context)
+}
+
+func TestContextPrintsOnlyTheCurrentPhaseIdempotently(t *testing.T) {
+	h := newHarness(t)
+
+	// Planning
+	first := h.must("", "context")
+	require.Equal(t, first, h.must("", "context"))
+	require.Contains(t, first, "## Plan the walkthrough")
+	require.NotContains(t, first, "## Look for concerns")
+	require.NotContains(t, first, "## Draft the review comments")
+	require.Equal(t, review.Planning, h.review().Phase)
+
+	// Reviewing (single-agent)
+	h.must(plan, "plan", "set")
+	first = h.must("", "context")
+	require.Equal(t, first, h.must("", "context"))
+	require.Contains(t, first, "Phase: reviewing")
+	require.Contains(t, first, "## Look for concerns")
+	require.NotContains(t, first, "## Plan the walkthrough")
+	require.NotContains(t, first, "## Draft the review comments")
+	require.Equal(t, review.Reviewing, h.review().Phase)
+
+	// Drafting
+	h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--note", "check two")
+	h.must("", "concern", "done")
+	first = h.must("", "context")
+	require.Equal(t, first, h.must("", "context"))
+	require.Contains(t, first, "Phase: drafting")
+	require.Contains(t, first, "check two")
+	require.Contains(t, first, "Could this be simpler?")
+	require.Contains(t, first, "## Draft the review comments")
+	require.NotContains(t, first, "## Look for concerns")
+	require.NotContains(t, first, "## Walkthrough")
+	require.Equal(t, review.Drafting, h.review().Phase)
+
+	// Walkthrough
+	h.must("keep this short", "comment", "add", "--file", "a.go", "--line", "2")
+	h.must("hold back", "comment", "add", "--file", "b.go", "--line", "6")
+	h.must("", "comment", "done")
+	first = h.must("", "context")
+	require.Equal(t, first, h.must("", "context"))
+	require.Contains(t, first, "Phase: walkthrough")
+	require.Contains(t, first, "## Walkthrough")
+	require.NotContains(t, first, "## Draft the review comments")
+	require.Equal(t, review.Walkthrough, h.review().Phase)
+
+	// WrapUp
+	h.must("", "comment", "approve", "c2")
+	h.must("", "wrapup", "--quiet")
+	first = h.must("", "context")
+	require.Equal(t, first, h.must("", "context"))
+	require.Contains(t, first, "Phase: wrapup")
+	require.Contains(t, first, "keep this short")
+	require.NotContains(t, first, "hold back")
+	require.Contains(t, first, "Could this be simpler?")
+	require.Contains(t, first, "## Write the summary")
+	require.NotContains(t, first, "## Walkthrough")
+	require.Equal(t, review.WrapUp, h.review().Phase)
+
+	// Submitted
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.Phase, r.Event, r.ReviewURL = review.Submitted, "approve", "https://example.test/review/1"
+		return nil
+	})
+	require.NoError(t, err)
+	first = h.must("", "context")
+	require.Equal(t, first, h.must("", "context"))
+	require.Contains(t, first, "already submitted (approve): https://example.test/review/1")
+	require.NotContains(t, first, "## Write the summary")
+}
+
+func TestReviewerCanFinishBeforeThePlanIsSaved(t *testing.T) {
+	h := newHarness(t)
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.Reviewer.Harness = "codex"
+		return nil
+	})
+	require.NoError(t, err)
+
+	h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--note", "early finding")
+	h.must("", "concern", "done")
+	require.Equal(t, review.Planning, h.review().Phase)
+	require.True(t, h.review().Reviewer.Done)
+	require.Contains(t, h.must("", "context", "--role", "reviewer"), "already finished filing concerns")
+
+	out := h.must(plan, "plan", "set")
+	require.Equal(t, review.Reviewing, h.review().Phase)
+	require.Contains(t, out, "codex has finished reviewing the code")
+	require.Contains(t, out, "prguide concern list --wait")
+	require.NotContains(t, out, "## Draft the review comments")
+
+	out = h.must("", "concern", "list", "--wait")
+	require.Equal(t, review.Drafting, h.review().Phase)
+	require.Contains(t, out, "early finding")
+	require.Contains(t, out, "## Draft the review comments")
+}
+
+func TestDraftingVoiceInlineAndFallback(t *testing.T) {
+	t.Run("prints user voice description and cached sample", func(t *testing.T) {
+		h := newHarness(t)
+		userVoice := filepath.Join(h.env["XDG_CONFIG_HOME"], "prguide", "voice.md")
+		require.NoError(t, os.MkdirAll(filepath.Dir(userVoice), 0o755))
+		require.NoError(t, os.WriteFile(userVoice, []byte("Short and direct."), 0o644))
+
+		h.must(plan, "plan", "set")
+		out := h.must("", "concern", "done")
+		require.Contains(t, out, "How they describe their own review style:\n\nShort and direct.")
+		require.Contains(t, out, "Could this be simpler?")
+	})
+
+	t.Run("collects and caches voice when missing", func(t *testing.T) {
+		h := newHarness(t)
+		voicePath := filepath.Join(filepath.Dir(filepath.Dir(h.dir)), "voice.md")
+		require.NoError(t, os.Remove(voicePath))
+		h.must(plan, "plan", "set")
+
+		var out bytes.Buffer
+		app := &cli.App{
+			Run:    voiceScripted{},
+			Getenv: func(k string) string { return h.env[k] },
+			Dir:    h.dir,
+			Stdin:  strings.NewReader(""),
+			Stdout: &out,
+			Stderr: &out,
+			NewViewer: func(string) cli.Viewer {
+				return h.viewer
+			},
+		}
+		cmd := app.Command()
+		cmd.SetArgs([]string{"concern", "done"})
+		require.NoError(t, cmd.ExecuteContext(context.Background()), out.String())
+		require.Contains(t, out.String(), "Nice catch, let's simplify.")
+		require.Contains(t, out.String(), "## Draft the review comments")
+
+		cached, err := os.ReadFile(voicePath)
+		require.NoError(t, err)
+		require.Contains(t, string(cached), "Nice catch, let's simplify.")
+	})
+
+	t.Run("offline voice failure does not block entering drafting", func(t *testing.T) {
+		h := newHarness(t)
+		require.NoError(t, os.Remove(filepath.Join(filepath.Dir(filepath.Dir(h.dir)), "voice.md")))
+		userVoice := filepath.Join(h.env["XDG_CONFIG_HOME"], "prguide", "voice.md")
+		require.NoError(t, os.MkdirAll(filepath.Dir(userVoice), 0o755))
+		require.NoError(t, os.WriteFile(userVoice, []byte("Short and direct."), 0o644))
+		h.offline = true
+
+		h.must(plan, "plan", "set")
+		out := h.must("", "concern", "done")
+		require.Equal(t, review.Drafting, h.review().Phase)
+		require.Contains(t, out, "Short and direct.")
+		require.NotContains(t, out, "No posted review comments were found")
+		require.Contains(t, out, "## Draft the review comments")
+	})
+}
+
+type voiceScripted struct{}
+
+func (voiceScripted) Run(_ context.Context, _, name string, args ...string) ([]byte, error) {
+	if name == "gh" && len(args) >= 2 && args[0] == "api" {
+		switch {
+		case args[1] == "user":
+			return []byte("sam\n"), nil
+		case strings.HasPrefix(args[1], "search/issues?"):
+			return []byte(`{"items":[{"pull_request":{"url":"https://api.github.com/repos/acme/widgets/pulls/1"}}]}`), nil
+		case strings.Contains(args[1], "/comments"):
+			return []byte(`[{"body":"Nice catch, let's simplify.","user":{"login":"sam"}}]`), nil
+		}
+	}
+	return nil, fmt.Errorf("%s %v is not scripted", name, args)
+}
+
+func (s voiceScripted) RunInput(ctx context.Context, dir string, _ []byte, name string, args ...string) ([]byte, error) {
+	return s.Run(ctx, dir, name, args...)
+}
+
+func TestWrapUpPrintsOnlyApprovedCommentsInline(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	h.must("", "concern", "done")
+	h.must("approved text", "comment", "add", "--file", "a.go", "--line", "2")
+	h.must("pending text", "comment", "add", "--file", "b.go", "--line", "6")
+	h.must("", "comment", "done")
+	h.must("", "comment", "approve", "c1")
+
+	out := h.must("", "wrapup")
+	require.Contains(t, out, "1 comments approved to post, 1 pending.")
+	require.Contains(t, out, "approved text")
+	require.NotContains(t, out, "pending text")
 }

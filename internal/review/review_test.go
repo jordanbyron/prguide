@@ -91,7 +91,7 @@ func TestSetPlan(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, review.Walkthrough, r.Phase)
+			require.Equal(t, review.Reviewing, r.Phase)
 			require.Len(t, r.Steps, 2+min(len(c.wantRest), 1))
 			if c.wantRest == nil {
 				require.Equal(t, [2]int{11, 13}, r.Steps[1].Changes[0].Hunks[0].New)
@@ -421,4 +421,77 @@ func TestStoreLoadsLegacyReviewWithoutContextOrCommits(t *testing.T) {
 	require.Empty(t, r.Steps[0].Context)
 	require.Equal(t, "a.go", r.Steps[0].Changes[0].Path)
 	require.False(t, r.Steps[0].Changes[0].Test)
+}
+
+func TestPhaseTransitions(t *testing.T) {
+	t.Run("prep phases advance in order", func(t *testing.T) {
+		r := &review.Review{Phase: review.Planning}
+		require.True(t, r.Phase.InPrep())
+		require.ErrorContains(t, r.FinishReviewing(), "no plan yet")
+		require.ErrorContains(t, r.FinishDrafting(), "no plan yet")
+		require.ErrorContains(t, r.StartWrapUp(), "no plan yet")
+
+		require.NoError(t, r.SetPlan(review.Plan{Overview: "o", Steps: []review.PlanStep{
+			step("all", review.PlanChange{Path: "a.go"}, review.PlanChange{Path: "b.go"}),
+		}}, files(t)))
+		require.Equal(t, review.Reviewing, r.Phase)
+		require.True(t, r.Phase.InPrep())
+		require.ErrorContains(t, r.FinishDrafting(), "finish looking for concerns first")
+
+		require.NoError(t, r.FinishReviewing())
+		require.Equal(t, review.Drafting, r.Phase)
+		require.True(t, r.Phase.InPrep())
+		// Idempotent once already drafting.
+		require.NoError(t, r.FinishReviewing())
+		require.Equal(t, review.Drafting, r.Phase)
+
+		require.NoError(t, r.FinishDrafting())
+		require.Equal(t, review.Walkthrough, r.Phase)
+		require.False(t, r.Phase.InPrep())
+		// Idempotent once already in walkthrough, and FinishReviewing does not regress it.
+		require.NoError(t, r.FinishDrafting())
+		require.NoError(t, r.FinishReviewing())
+		require.Equal(t, review.Walkthrough, r.Phase)
+
+		require.NoError(t, r.StartWrapUp())
+		require.Equal(t, review.WrapUp, r.Phase)
+		require.ErrorContains(t, r.FinishDrafting(), "already wrapping up")
+	})
+
+	t.Run("replanning preserves walkthrough and does not touch submitted", func(t *testing.T) {
+		p := review.Plan{Overview: "o", Steps: []review.PlanStep{
+			step("all", review.PlanChange{Path: "a.go"}, review.PlanChange{Path: "b.go"}),
+		}}
+		r := planned(t)
+		require.NoError(t, r.FinishReviewing())
+		require.NoError(t, r.FinishDrafting())
+		require.Equal(t, review.Walkthrough, r.Phase)
+
+		require.NoError(t, r.SetPlan(p, files(t)))
+		require.Equal(t, review.Walkthrough, r.Phase)
+
+		r.Phase = review.WrapUp
+		require.NoError(t, r.SetPlan(p, files(t)))
+		require.Equal(t, review.Walkthrough, r.Phase)
+
+		r.Phase, r.ReviewURL = review.Submitted, "https://example.test/review/1"
+		require.ErrorContains(t, r.SetPlan(p, files(t)), "already submitted")
+		require.ErrorContains(t, r.FinishReviewing(), "already submitted")
+		require.ErrorContains(t, r.FinishDrafting(), "already submitted")
+		require.ErrorContains(t, r.StartWrapUp(), "already submitted")
+	})
+
+	t.Run("finish drafting names an active reviewer", func(t *testing.T) {
+		r := planned(t)
+		r.Reviewer.Harness = "codex"
+		require.ErrorContains(t, r.FinishDrafting(), "codex is still reviewing")
+	})
+
+	t.Run("stepping during prep keeps prep phase", func(t *testing.T) {
+		r := planned(t)
+		require.Equal(t, review.Reviewing, r.Phase)
+		require.NoError(t, r.Go("1"))
+		require.Equal(t, 1, r.Current)
+		require.Equal(t, review.Reviewing, r.Phase)
+	})
 }

@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -38,33 +40,71 @@ repository's .prguide folder; --refresh reads it again.`,
 			if err != nil {
 				return err
 			}
-			if described, err := os.ReadFile(filepath.Join(a.userConfigDir(), "voice.md")); err == nil {
-				write(a.Stdout, "How they describe their own review style:\n\n%s\n\n", strings.TrimSpace(string(described)))
+			described, sample, err := a.readVoice(cmd.Context(), ws, refresh)
+			if err != nil {
+				return err
 			}
-			sample, err := os.ReadFile(ws.Voice())
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return fmt.Errorf("reading the voice sample: %w", err)
-			}
-			if err != nil || refresh {
-				collected, err := voice.Collect(cmd.Context(), a.Run, a.Dir)
-				if err != nil {
-					return err
-				}
-				if err := os.WriteFile(ws.Voice(), []byte(collected), 0o644); err != nil {
-					return fmt.Errorf("saving the voice sample: %w", err)
-				}
-				sample = []byte(collected)
-			}
-			if strings.TrimSpace(string(sample)) == "" {
-				write(a.Stdout, "No posted review comments were found to learn from.\n")
-				return nil
-			}
-			write(a.Stdout, "%s\n", strings.TrimSpace(string(sample)))
+			writeVoice(a.Stdout, described, sample)
 			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&refresh, "refresh", false, "read your recent comments from GitHub again")
 	return cmd
+}
+
+func (a *App) readVoice(ctx context.Context, ws workspace.Workspace, refresh bool) (described, sample string, err error) {
+	if data, readErr := os.ReadFile(filepath.Join(a.userConfigDir(), "voice.md")); readErr == nil {
+		described = strings.TrimSpace(string(data))
+	}
+	data, readErr := os.ReadFile(ws.Voice())
+	if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
+		return described, "", fmt.Errorf("reading the voice sample: %w", readErr)
+	}
+	if readErr != nil || refresh {
+		collected, collectErr := voice.Collect(ctx, a.Run, a.Dir)
+		if collectErr != nil {
+			return described, "", collectErr
+		}
+		if err := os.MkdirAll(ws.Root, 0o755); err != nil {
+			return described, "", fmt.Errorf("creating %s: %w", ws.Root, err)
+		}
+		if err := os.WriteFile(ws.Voice(), []byte(collected), 0o644); err != nil {
+			return described, "", fmt.Errorf("saving the voice sample: %w", err)
+		}
+		data = []byte(collected)
+	}
+	return described, strings.TrimSpace(string(data)), nil
+}
+
+func writeVoice(w io.Writer, described, sample string) {
+	if described != "" {
+		write(w, "How they describe their own review style:\n\n%s\n\n", described)
+	}
+	if sample == "" {
+		write(w, "No posted review comments were found to learn from.\n")
+		return
+	}
+	write(w, "%s\n", sample)
+}
+
+// printVoice prints the person's review voice inline when entering a phase
+// that writes as them. A GitHub failure does not block the phase: whatever is
+// already on disk is still shown.
+func (a *App) printVoice(ctx context.Context, ws workspace.Workspace) {
+	described, sample, err := a.readVoice(ctx, ws, false)
+	if err != nil {
+		write(a.Stderr, "could not load voice sample: %v\n", err)
+	}
+	write(a.Stdout, "\n## Review voice\n\n")
+	if err != nil {
+		if described != "" {
+			write(a.Stdout, "How they describe their own review style:\n\n%s\n", described)
+		} else {
+			write(a.Stdout, "No voice sample is available.\n")
+		}
+		return
+	}
+	writeVoice(a.Stdout, described, sample)
 }
 
 func (a *App) promptsCommand() *cobra.Command {

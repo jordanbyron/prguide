@@ -286,8 +286,18 @@ func (a *App) concernCommand() *cobra.Command {
 					return err
 				}
 			}
+			if wait && r.Phase == review.Reviewing {
+				if r, err = s.store.Update(func(r *review.Review) error {
+					return r.FinishReviewing()
+				}); err != nil {
+					return err
+				}
+			}
 			if asJSON {
 				return json.NewEncoder(a.Stdout).Encode(r.Concerns)
+			}
+			if wait && r.Phase == review.Drafting {
+				return a.printPhase(cmd.Context(), s, r)
 			}
 			if len(r.Concerns) == 0 {
 				write(a.Stdout, "No concerns.\n")
@@ -297,10 +307,6 @@ func (a *App) concernCommand() *cobra.Command {
 			}
 			if r.Reviewer.Harness != "" && !r.Reviewer.Done {
 				write(a.Stdout, "\n%s is still reviewing; --wait waits for it.\n", r.Reviewer.Harness)
-				return nil
-			}
-			if wait {
-				return s.say(a.Stdout, r, "comments")
 			}
 			return nil
 		},
@@ -330,7 +336,7 @@ func (a *App) concernCommand() *cobra.Command {
 		},
 	}, &cobra.Command{
 		Use:   "done",
-		Short: "Say the reviewer has filed everything it found",
+		Short: "Finish looking for concerns and move on to drafting comments",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			s, err := a.open(cmd.Context())
@@ -338,23 +344,36 @@ func (a *App) concernCommand() *cobra.Command {
 				return err
 			}
 			r, err := s.store.Update(func(r *review.Review) error {
-				r.Reviewer.Done = true
-				return nil
+				if r.Reviewer.Harness != "" {
+					if r.Phase == review.Submitted {
+						return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
+					}
+					r.Reviewer.Done = true
+					return nil
+				}
+				return r.FinishReviewing()
 			})
 			if err != nil {
 				return err
 			}
-			write(a.Stdout, "Recorded %d concerns. You are finished.\n", len(r.Concerns))
-			// The reviewer's work is done and the guide is the one to talk
-			// to, so its pane goes. This comes last: the command may be
-			// running in that pane.
-			if opened := loadPanes(s.folder); opened.Reviewer != "" && !s.cfg.Layout.KeepReviewer {
-				closing := opened.Reviewer
-				opened.Reviewer = ""
-				if data, err := json.MarshalIndent(opened, "", "  "); err == nil {
-					_ = os.WriteFile(panesPath(s.folder), data, 0o644)
+			if r.Reviewer.Harness != "" {
+				write(a.Stdout, "Recorded %d concerns. You are finished.\n", len(r.Concerns))
+				// The reviewer's work is done and the guide is the one to talk
+				// to, so its pane goes. This comes last: the command may be
+				// running in that pane.
+				if opened := loadPanes(s.folder); opened.Reviewer != "" && !s.cfg.Layout.KeepReviewer {
+					closing := opened.Reviewer
+					opened.Reviewer = ""
+					if data, err := json.MarshalIndent(opened, "", "  "); err == nil {
+						_ = os.WriteFile(panesPath(s.folder), data, 0o644)
+					}
+					_ = rex.Close(cmd.Context(), a.Run, closing)
 				}
-				_ = rex.Close(cmd.Context(), a.Run, closing)
+				return nil
+			}
+			write(a.Stdout, "Recorded %d concerns.\n", len(r.Concerns))
+			if r.Phase == review.Drafting {
+				return a.printPhase(cmd.Context(), s, r)
 			}
 			return nil
 		},
@@ -547,6 +566,26 @@ func (a *App) commentCommand() *cobra.Command {
 				return err
 			}
 			return a.rewrite(cmd.Context(), s, args[0], "", false)
+		},
+	}, &cobra.Command{
+		Use:   "done",
+		Short: "Finish drafting comments and start the walkthrough",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			s, err := a.open(ctx)
+			if err != nil {
+				return err
+			}
+			r, err := s.store.Update(func(r *review.Review) error {
+				return r.FinishDrafting()
+			})
+			if err != nil {
+				return err
+			}
+			a.sync(ctx, s)
+			write(a.Stdout, "Drafted %d comments across %d steps. The walkthrough is ready.\n", len(r.Comments), len(r.Steps))
+			return a.printPhase(ctx, s, r)
 		},
 	})
 	return cmd

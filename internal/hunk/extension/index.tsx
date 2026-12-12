@@ -81,7 +81,7 @@ interface Review {
     mergeable?: boolean;
     threads?: ReviewThread[];
   };
-  phase: "planning" | "walkthrough" | "wrapup" | "submitted";
+  phase: "planning" | "reviewing" | "drafting" | "walkthrough" | "wrapup" | "submitted";
   overview: string;
   steps: Step[];
   current: number;
@@ -124,6 +124,31 @@ function useSnapshot() {
   );
 }
 
+function isBrowsing(phase: Review["phase"] | undefined) {
+  return phase === "reviewing" || phase === "drafting" || phase === "walkthrough";
+}
+
+function prepMessage(review: Review): string | null {
+  switch (review.phase) {
+    case "planning":
+      return "The guide is reading the pull request and planning the steps.";
+    case "reviewing":
+      if (review.reviewer.harness && !review.reviewer.done) {
+        return `${review.reviewer.harness} is reviewing the code for concerns.`;
+      }
+      return "The guide is looking for concerns.";
+    case "drafting":
+      return "The guide is drafting review comments.";
+    case "submitted":
+      return null;
+    default:
+      if (review.reviewer.harness && !review.reviewer.done) {
+        return `${review.reviewer.harness} is still reviewing.`;
+      }
+      return null;
+  }
+}
+
 function loadReview(): Review | null {
   try {
     return JSON.parse(readFileSync(join(reviewDir, "review.json"), "utf8")) as Review;
@@ -138,7 +163,7 @@ function readReview() {
   const review = loadReview();
   if (!review) return;
   // Showing files whole lasts until the person leaves the step.
-  const stayed = review.phase === "walkthrough" && review.current === snapshot.wholeStep;
+  const stayed = isBrowsing(review.phase) && review.current === snapshot.wholeStep;
   publish({ review, wholeStep: stayed ? snapshot.wholeStep : 0 });
 }
 
@@ -206,7 +231,7 @@ function overlaps(a: readonly [number, number] | undefined, b: [number, number])
 
 /** The files and hunks of the current step, or null when the whole diff should show. */
 function stepScope(review: Review, files: readonly ExtensionDiffFile[], whole: boolean) {
-  const step = review.phase === "walkthrough" ? review.steps[review.current - 1] : undefined;
+  const step = isBrowsing(review.phase) ? review.steps[review.current - 1] : undefined;
   if (!step) return null;
   const scope: { fileId: string; hunkIndexes: number[] }[] = [];
   for (const change of step.changes) {
@@ -400,19 +425,22 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration, selec
     addWrapped(`by ${review.pr.author}${prTags.length > 0 ? ` · ${prTags.join(" · ")}` : ""}`, theme.muted);
     const checks = checksLine(review.pr.checks);
     const checksColor = checks.failed > 0 ? theme.badgeRemoved : theme.muted;
-    if (phase !== "walkthrough" || current === 0 || checks.failed > 0) addWrapped(checks.text, checksColor);
+    if (!isBrowsing(phase) || current === 0 || checks.failed > 0) addWrapped(checks.text, checksColor);
     // Someone else's approval may make this review unneeded, so it shows on
     // every screen until the review is posted.
     const approval = approvalLine(review.pr);
     if (approval && phase !== "submitted") addWrapped(approval, theme.badgeAdded);
-    if (review.lenses && (phase === "planning" || (phase === "walkthrough" && current === 0))) {
+    if (review.lenses && (phase === "planning" || (isBrowsing(phase) && current === 0))) {
       addWrapped(`Looking for ${review.lenses.join(", ")}, ${review.depth ?? "standard"} depth`, theme.muted);
     }
     add("");
 
     const step = review.steps[current - 1];
+    const prep = prepMessage(review);
+    let shownPrep = false;
     if (phase === "planning") {
-      addWrapped("The guide is reading the pull request and planning the steps.", theme.muted);
+      addWrapped(prep ?? "The guide is reading the pull request and planning the steps.", theme.muted);
+      shownPrep = true;
     } else if (phase === "wrapup" || phase === "submitted") {
       add(phase === "submitted" ? `Submitted: ${review.event}` : "Final review", theme.accent);
       if (review.reviewUrl) addWrapped(review.reviewUrl, theme.muted);
@@ -495,12 +523,17 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration, selec
       add("");
       addWrapped(review.overview);
       add("");
-      addWrapped(`${key("next")} starts step 1 of ${review.steps.length}.`, theme.muted);
+      if (prep) {
+        addWrapped(prep, theme.muted);
+        shownPrep = true;
+      } else {
+        addWrapped(`${key("next")} starts step 1 of ${review.steps.length}.`, theme.muted);
+      }
     }
 
     // One step's worth at a time. The overview lists none, and the wrap-up
     // lists only what will be posted.
-    const walking = phase === "walkthrough";
+    const walking = isBrowsing(phase);
     const inStep = <T extends Anchored>(items: T[]) => items.filter((item) => walking && item.step === current && current > 0);
     const reveal = (item: Anchored) => {
       const file = files.find((f) => f.path === item.path);
@@ -511,9 +544,9 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration, selec
     const stepConcerns = inStep(review.concerns);
     const nits = stepConcerns.filter(isNit);
     const concerns = review.nits ? stepConcerns : stepConcerns.filter((c) => !isNit(c));
-    if (review.reviewer.harness && !review.reviewer.done) {
+    if (prep && !shownPrep) {
       add("");
-      addWrapped(`${review.reviewer.harness} is still reviewing.`, theme.muted);
+      addWrapped(prep, theme.muted);
     }
     if (concerns.length > 0) {
       add("");
@@ -582,9 +615,9 @@ function GuidePane({ width, theme, actions, keybindings, reviewGeneration, selec
       add("");
       add("Steps", theme.accent);
       const goTo = (target: string) => () => void run(["step", "show", target, "--quiet"]);
-      add(`${current === 0 && phase === "walkthrough" ? "▸" : " "} Overview`, theme.text, goTo("overview"));
+      add(`${current === 0 && isBrowsing(phase) ? "▸" : " "} Overview`, theme.text, goTo("overview"));
       review.steps.forEach((s, i) => {
-        const marker = current === i + 1 && phase === "walkthrough" ? "▸" : " ";
+        const marker = current === i + 1 && isBrowsing(phase) ? "▸" : " ";
         const notes =
           review.concerns.filter((c) => c.step === i + 1).length +
           review.comments.filter((c) => c.step === i + 1).length;
@@ -885,7 +918,7 @@ export default function registerGuide(hunk: HunkExtensionAPI) {
   });
 
   hunk.registerCommand({ id: "wholeFiles", title: "Show this step's files whole", key: "Z" }, (ctx) => {
-    const current = snapshot.review?.phase === "walkthrough" ? snapshot.review.current : 0;
+    const current = snapshot.review && isBrowsing(snapshot.review.phase) ? snapshot.review.current : 0;
     if (current === 0) {
       ctx.notify("The whole diff is already showing");
       return;
