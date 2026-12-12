@@ -469,6 +469,9 @@ func beginReview(store review.Store, pr review.PullRequest, reviewer string, loo
 			if pr.Viewer != "" {
 				r.PR.Viewer = pr.Viewer
 			}
+			if len(r.PR.Commits) == 0 {
+				r.PR.Commits = pr.Commits
+			}
 			return nil
 		})
 	}

@@ -1271,3 +1271,29 @@ func TestChatFocusesAndPrefillsTheGuide(t *testing.T) {
 		}
 	})
 }
+
+func TestContextPrintsCommitHeadlinesOldestFirst(t *testing.T) {
+	h := newHarness(t)
+	require.NotContains(t, h.must("", "context"), "## Commits")
+
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.PR.Commits = []string{"refactor: prepare a", "feat: add two"}
+		return nil
+	})
+	require.NoError(t, err)
+
+	out := h.must("", "context")
+	require.Contains(t, out, "## Commits\n\n1. refactor: prepare a\n2. feat: add two\n")
+}
+
+func TestPlanSupportsStructuredStepContext(t *testing.T) {
+	h := newHarness(t)
+	enriched := `{"overview":"Adds two and six.","steps":[
+		{"title":"Two","description":"d","context":[{"label":"Called from","text":"cmd/main.go"}],"changes":[{"path":"a.go"}]},
+		{"title":"Six","description":"d","changes":[{"path":"b.go"}]}]}`
+	h.must(enriched, "plan", "set")
+
+	require.Contains(t, h.must("", "step", "show", "1"), "Called from: cmd/main.go\n")
+	require.Contains(t, h.must("", "plan", "show"), "Called from: cmd/main.go\n")
+	require.Empty(t, h.review().Steps[1].Context)
+}

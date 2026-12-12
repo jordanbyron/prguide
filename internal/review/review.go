@@ -60,6 +60,8 @@ type PullRequest struct {
 	MergeCommit string `json:"mergeCommit,omitempty"`
 	// Viewer is the GitHub login of the person signed into gh.
 	Viewer string `json:"viewer,omitempty"`
+	// Commits holds the pull request's commit headlines, oldest first.
+	Commits []string `json:"commits,omitempty"`
 	Standing
 	// Threads are existing GitHub review threads on this pull request. They are
 	// read-only context and are never adopted into Comments or posted.
@@ -160,17 +162,28 @@ type Check struct {
 
 // Step is one bundle of changes the reviewer looks at together.
 type Step struct {
-	Title       string   `json:"title"`
-	Description string   `json:"description"`
-	Changes     []Change `json:"changes"`
+	Title       string        `json:"title"`
+	Description string        `json:"description"`
+	Context     []StepContext `json:"context,omitempty"`
+	Changes     []Change      `json:"changes"`
 	// Leftover marks the step SetPlan adds for what the plan put in no step.
 	Leftover bool `json:"leftover,omitempty"`
 }
 
+// StepContext is one verified background fact about a step, such as where the
+// changed code is called from or which test covers it.
+type StepContext struct {
+	Label string `json:"label"`
+	Text  string `json:"text"`
+}
+
 // Change is a file in a step. No hunks means the whole file.
 type Change struct {
-	Path  string    `json:"path"`
-	Hunks []HunkRef `json:"hunks,omitempty"`
+	Path      string    `json:"path"`
+	Hunks     []HunkRef `json:"hunks,omitempty"`
+	Additions int       `json:"additions,omitempty"`
+	Deletions int       `json:"deletions,omitempty"`
+	Test      bool      `json:"test,omitempty"`
 }
 
 // HunkRef names a hunk by its 1-based number and carries its line ranges, so a
@@ -234,9 +247,10 @@ type Plan struct {
 
 // PlanStep is a step as the agent writes it, hunks by number.
 type PlanStep struct {
-	Title       string       `json:"title"`
-	Description string       `json:"description"`
-	Changes     []PlanChange `json:"changes"`
+	Title       string        `json:"title"`
+	Description string        `json:"description"`
+	Context     []StepContext `json:"context,omitempty"`
+	Changes     []PlanChange  `json:"changes"`
 }
 
 // PlanChange is a file in a planned step; no hunks means the whole file.
@@ -270,6 +284,15 @@ func (r *Review) SetPlan(plan Plan, files []diff.File) error {
 			problems = append(problems, name+" has no changes")
 		}
 		step := Step{Title: ps.Title, Description: ps.Description}
+		for _, entry := range ps.Context {
+			label := strings.TrimSpace(entry.Label)
+			text := strings.TrimSpace(entry.Text)
+			if label == "" || text == "" {
+				problems = append(problems, name+": context entry needs both label and text")
+				continue
+			}
+			step.Context = append(step.Context, StepContext{Label: label, Text: text})
+		}
 		for _, pc := range ps.Changes {
 			file, ok := diff.Find(files, pc.Path)
 			if !ok {
@@ -314,8 +337,9 @@ func resolveChange(file diff.File, pc PlanChange, covered map[string]map[int]boo
 	if covered[file.Path] == nil {
 		covered[file.Path] = map[int]bool{}
 	}
-	change := Change{Path: file.Path}
+	change := Change{Path: file.Path, Test: diff.IsTestFile(file.Path)}
 	if len(pc.Hunks) == 0 {
+		change.Additions, change.Deletions = file.Additions, file.Deletions
 		for n := range file.Hunks {
 			covered[file.Path][n+1] = true
 		}
@@ -327,6 +351,9 @@ func resolveChange(file diff.File, pc PlanChange, covered map[string]map[int]boo
 			return Change{}, fmt.Errorf("%s has no hunk %d (it has %d)", file.Path, n, len(file.Hunks))
 		}
 		h := file.Hunks[n-1]
+		add, del := h.Stats()
+		change.Additions += add
+		change.Deletions += del
 		change.Hunks = append(change.Hunks, HunkRef{Number: n, Old: h.Old, New: h.New})
 		covered[file.Path][n] = true
 	}
@@ -338,22 +365,26 @@ func uncovered(files []diff.File, covered map[string]map[int]bool) []Change {
 	var rest []Change
 	for _, f := range files {
 		seen := covered[f.Path]
+		test := diff.IsTestFile(f.Path)
 		if len(f.Hunks) == 0 {
 			if seen == nil {
-				rest = append(rest, Change{Path: f.Path})
+				rest = append(rest, Change{Path: f.Path, Test: test})
 			}
 			continue
 		}
-		change := Change{Path: f.Path}
+		change := Change{Path: f.Path, Test: test}
 		for n, h := range f.Hunks {
 			if !seen[n+1] {
+				add, del := h.Stats()
+				change.Additions += add
+				change.Deletions += del
 				change.Hunks = append(change.Hunks, HunkRef{Number: n + 1, Old: h.Old, New: h.New})
 			}
 		}
 		switch len(change.Hunks) {
 		case 0:
 		case len(f.Hunks):
-			rest = append(rest, Change{Path: f.Path})
+			rest = append(rest, Change{Path: f.Path, Additions: f.Additions, Deletions: f.Deletions, Test: test})
 		default:
 			rest = append(rest, change)
 		}

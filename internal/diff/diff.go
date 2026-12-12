@@ -5,6 +5,8 @@ package diff
 
 import (
 	"fmt"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -229,4 +231,59 @@ func (f File) Excerpt(side Side, line int) string {
 		}
 	}
 	return ""
+}
+
+// Stats returns the number of added and deleted lines in the hunk.
+func (h Hunk) Stats() (additions, deletions int) {
+	for _, l := range h.Lines {
+		switch l.Kind {
+		case '+':
+			additions++
+		case '-':
+			deletions++
+		}
+	}
+	return additions, deletions
+}
+
+// testDirs are path segments that identify test directories across common
+// project layouts.
+var testDirs = []string{"test", "tests", "spec", "specs", "__tests__"}
+
+// camelTestExts are file extensions where a CamelCase *Test, *Tests or *Spec
+// stem names a test file rather than a specification document.
+var camelTestExts = []string{".cs", ".dart", ".groovy", ".java", ".js", ".jsx", ".kt", ".php", ".rb", ".scala", ".swift", ".ts", ".tsx"}
+
+// IsTestFile reports whether p looks like a test file by its directory or
+// filename convention.
+func IsTestFile(p string) bool {
+	parts := strings.Split(p, "/")
+	for _, dir := range parts[:len(parts)-1] {
+		if slices.Contains(testDirs, strings.ToLower(dir)) {
+			return true
+		}
+	}
+	base := path.Base(p)
+	ext := path.Ext(base)
+	if ext == "" {
+		return false
+	}
+	stem := strings.TrimSuffix(base, ext)
+	lower := strings.ToLower(stem)
+	if strings.HasPrefix(lower, "test_") ||
+		strings.HasSuffix(lower, "_test") ||
+		strings.HasSuffix(lower, "_spec") ||
+		strings.HasSuffix(lower, ".test") ||
+		strings.HasSuffix(lower, ".spec") {
+		return true
+	}
+	if !slices.Contains(camelTestExts, strings.ToLower(ext)) {
+		return false
+	}
+	for _, suffix := range []string{"Test", "Tests", "Spec"} {
+		if len(stem) > len(suffix) && strings.HasSuffix(stem, suffix) {
+			return true
+		}
+	}
+	return false
 }
