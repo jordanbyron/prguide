@@ -37,6 +37,7 @@ type Viewer interface {
 	RemoveNote(ctx context.Context, id string) error
 	Notes(ctx context.Context, kind string) ([]hunk.Note, error)
 	Selection(ctx context.Context) (hunk.Selection, bool)
+	Navigate(ctx context.Context, path string, side diff.Side, line int) error
 }
 
 // App is the command with everything it reaches outside itself.
@@ -77,7 +78,7 @@ func (a *App) Command() *cobra.Command {
 	root.SetOut(a.Stdout)
 	root.SetErr(a.Stderr)
 	root.AddCommand(
-		a.startCommand(), a.contextCommand(), a.chatCommand(), a.planCommand(), a.stepCommand(), a.nitsCommand(),
+		a.startCommand(), a.contextCommand(), a.chatCommand(), a.planCommand(), a.stepCommand(), a.showCommand(), a.nitsCommand(),
 		a.concernCommand(), a.commentCommand(), a.noteCommand(), a.syncCommand(),
 		a.wrapupCommand(), a.summaryCommand(), a.decideCommand(), a.submitCommand(),
 		a.checksCommand(), a.webCommand(),

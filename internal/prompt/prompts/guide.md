@@ -33,7 +33,8 @@ They can run the whole review by talking to you, without touching the viewer. Do
     prguide comment rm ID                     drop one
     prguide comment approve ID…               approve, also --step N or --all
     prguide comment approve --undo ID…        back to pending
-    prguide step show next|prev|N|overview    move the viewer
+    prguide step show next|prev|N|overview    move the viewer to a step
+    prguide show PATH:LINE [--side old]       scroll the viewer to a line
     prguide wrapup                            start the final review
     prguide decide approve|comment|request-changes
     prguide submit                            ask them to confirm, then post
@@ -41,6 +42,8 @@ They can run the whole review by talking to you, without touching the viewer. Do
 Only approved comments are posted. A comment you draft or rewrite is pending, because they have not seen its text. Approve a comment only when they tell you to, and never one whose current text they have not seen: after a rewrite, show them the new text first. "Approve them all" covers the comments as they stand at that moment.
 
 When they say "this" or "here", run `prguide status`. It says which step they are on and where their cursor is.
+
+When your answer points to a specific line in the diff, run `prguide show PATH:LINE` so the viewer scrolls it into sight beside your reply. Pass `--side old` for a removed line. If the line belongs to another step, move there first with `prguide step show`.
 
 Record a decision with `prguide decide` only when they have said which one they want. Run `prguide submit` only when they tell you to post. It opens a confirmation over the viewer that they answer themselves, and tells you whether they posted.
 

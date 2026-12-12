@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/jordanbyron/prguide/internal/config"
+	"github.com/jordanbyron/prguide/internal/diff"
 	"github.com/jordanbyron/prguide/internal/hunk"
 	"github.com/jordanbyron/prguide/internal/prompt"
 	"github.com/jordanbyron/prguide/internal/pull"
@@ -538,14 +539,22 @@ func (a *App) launch(ctx context.Context, s *session, r *review.Review, viewerPa
 }
 
 func (a *App) chatCommand() *cobra.Command {
-	return &cobra.Command{
+	var file, side string
+	var line int
+	var draft bool
+	cmd := &cobra.Command{
 		Use:   "chat [show|hide]",
-		Short: "Summon or dismiss the guide's pane",
-		Long: `Summon or dismiss the guide's pane.
+		Short: "Summon, focus or dismiss the guide's pane",
+		Long: `Summon, focus or dismiss the guide's pane.
 
 With the default layout the guide floats over the viewer and starts out of
 sight. This brings it forward to ask it something and puts it away again; the
-guide keeps working either way. With no argument it switches between the two.`,
+guide keeps working either way. With no argument it switches between the two,
+or focuses the guide when it sits in a split pane.
+
+With --file, or with --draft, --file and --line, it brings the guide forward
+and types the location into its input without pressing Return, so you can
+finish the sentence yourself.`,
 		Args:      cobra.MaximumNArgs(1),
 		ValidArgs: []string{"show", "hide"},
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -554,16 +563,43 @@ guide keeps working either way. With no argument it switches between the two.`,
 			if err != nil {
 				return err
 			}
-			opened := loadPanes(s.folder)
-			if opened.GuideLayer == "" {
-				return errors.New("the guide is not in a floating pane: set guide = \"float\" under [layout] and start the review again")
+			prefill, err := chatPrefill(file, side, line, cmd.Flags().Changed("line"), cmd.Flags().Changed("side"), draft)
+			if err != nil {
+				return err
 			}
-			show := len(args) == 1 && args[0] == "show"
-			switch {
-			case len(args) == 1 && args[0] != "show" && args[0] != "hide":
-				return fmt.Errorf("%q is not show or hide", args[0])
-			case len(args) == 0:
-				showing, err := rex.LayerShowing(ctx, a.Run, opened.Viewer, opened.GuideLayer)
+			action := ""
+			if len(args) == 1 {
+				action = args[0]
+				if action != "show" && action != "hide" {
+					return fmt.Errorf("%q is not show or hide", action)
+				}
+			}
+			if action == "hide" && prefill != "" {
+				return errors.New("cannot pre-fill a prompt while hiding the guide")
+			}
+			opened := loadPanes(s.folder)
+			if opened.Guide == "" {
+				return errors.New("this review has no guide pane")
+			}
+			if opened.GuideLayer == "" {
+				if action == "hide" {
+					return errors.New("the guide is not in a floating pane: set guide = \"float\" under [layout] and start the review again")
+				}
+				if err := rex.Focus(ctx, a.Run, opened.Guide); err != nil {
+					return err
+				}
+				if prefill != "" {
+					return rex.Type(ctx, a.Run, opened.Guide, prefill)
+				}
+				return nil
+			}
+			inside := opened.Viewer
+			if inside == "" {
+				inside = opened.Guide
+			}
+			show := action == "show" || prefill != ""
+			if action == "" && prefill == "" {
+				showing, err := rex.LayerShowing(ctx, a.Run, inside, opened.GuideLayer)
 				if err != nil {
 					return err
 				}
@@ -571,11 +607,51 @@ guide keeps working either way. With no argument it switches between the two.`,
 			}
 			if show {
 				// The layout may have changed since the review opened.
-				_ = rex.MoveLayer(ctx, a.Run, opened.Viewer, opened.GuideLayer, s.cfg.Layout.FloatBounds())
+				_ = rex.MoveLayer(ctx, a.Run, inside, opened.GuideLayer, s.cfg.Layout.FloatBounds())
 			}
-			return rex.ShowLayer(ctx, a.Run, opened.Viewer, opened.GuideLayer, show)
+			if err := rex.ShowLayer(ctx, a.Run, inside, opened.GuideLayer, show); err != nil {
+				return err
+			}
+			if prefill != "" {
+				return rex.Type(ctx, a.Run, opened.Guide, prefill)
+			}
+			return nil
 		},
 	}
+	cmd.Flags().StringVar(&file, "file", "", "pre-fill this file path in the guide's input")
+	cmd.Flags().IntVar(&line, "line", 0, "pre-fill this line number with --file")
+	cmd.Flags().StringVar(&side, "side", "new", "new for the changed file, old for a removed line")
+	cmd.Flags().BoolVar(&draft, "draft", false, "pre-fill a request to draft a comment on --file and --line")
+	return cmd
+}
+
+func chatPrefill(file, side string, line int, lineGiven, sideGiven, draft bool) (string, error) {
+	if lineGiven && line < 1 {
+		return "", errors.New("--line must be positive")
+	}
+	if line > 0 && file == "" {
+		return "", errors.New("--line needs --file")
+	}
+	if sideGiven && line == 0 {
+		return "", errors.New("--side needs --line")
+	}
+	if draft && (file == "" || line == 0) {
+		return "", errors.New("--draft needs --file and --line")
+	}
+	if file == "" {
+		return "", nil
+	}
+	parsedSide, err := diff.ParseSide(side)
+	if err != nil {
+		return "", err
+	}
+	if draft {
+		return fmt.Sprintf("Draft a comment on %s: ", where(file, parsedSide, line)), nil
+	}
+	if line > 0 {
+		return fmt.Sprintf("%s: ", where(file, parsedSide, line)), nil
+	}
+	return fmt.Sprintf("%s: ", file), nil
 }
 
 // nudge types a prompt into the guide's pane. An empty prompt says nothing,

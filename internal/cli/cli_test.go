@@ -36,18 +36,31 @@ diff --git a/b.go b/b.go
 +six
 `
 
+type navigation struct {
+	path string
+	side diff.Side
+	line int
+}
+
 // fakeViewer is a viewer that keeps its notes in memory.
 type fakeViewer struct {
-	closed bool
-	next   int
-	notes  map[string]hunk.Note
-	user   []hunk.Note
+	closed     bool
+	next       int
+	notes      map[string]hunk.Note
+	user       []hunk.Note
+	navigated  []navigation
+	navigateEr error
 }
 
 func (v *fakeViewer) Running(context.Context) bool { return !v.closed }
 
 func (v *fakeViewer) Selection(context.Context) (hunk.Selection, bool) {
 	return hunk.Selection{}, false
+}
+
+func (v *fakeViewer) Navigate(_ context.Context, path string, side diff.Side, line int) error {
+	v.navigated = append(v.navigated, navigation{path: path, side: side, line: line})
+	return v.navigateEr
 }
 
 func (v *fakeViewer) PutNote(_ context.Context, n hunk.Note) (string, error) {
@@ -996,4 +1009,172 @@ func TestStartFetchesAndPersistsExistingThreads(t *testing.T) {
 	require.Len(t, saved.PR.Threads, 1)
 	require.True(t, saved.PR.Threads[0].Resolved)
 	require.Len(t, saved.PR.Threads[0].Comments, 2)
+}
+
+func TestShowNavigatesTheViewerToALine(t *testing.T) {
+	t.Run("new and old sides", func(t *testing.T) {
+		h := newHarness(t)
+		h.must(plan, "plan", "set")
+
+		require.Equal(t, "Showing a.go:2.\n", h.must("", "show", "a.go:2"))
+		require.Equal(t, "Showing a.go:1 (old).\n", h.must("", "show", "a.go:1", "--side", "old"))
+		require.Equal(t, "Showing a.go:99.\n", h.must("", "show", "a.go:99"))
+		require.Equal(t, []navigation{
+			{path: "a.go", side: diff.New, line: 2},
+			{path: "a.go", side: diff.Old, line: 1},
+			{path: "a.go", side: diff.New, line: 99},
+		}, h.viewer.navigated)
+	})
+
+	t.Run("invalid arguments", func(t *testing.T) {
+		cases := []struct {
+			name string
+			args []string
+			want string
+		}{
+			{"missing line", []string{"show", "a.go"}, "is not path:line"},
+			{"empty path", []string{"show", ":2"}, "is not path:line"},
+			{"empty line", []string{"show", "a.go:"}, "is not path:line"},
+			{"zero line", []string{"show", "a.go:0"}, "is not path:line"},
+			{"negative line", []string{"show", "a.go:-1"}, "is not path:line"},
+			{"non-numeric line", []string{"show", "a.go:two"}, "is not path:line"},
+			{"bad side", []string{"show", "a.go:2", "--side", "middle"}, "is not old or new"},
+			{"file not in diff", []string{"show", "missing.go:2"}, "missing.go is not in the diff"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newHarness(t)
+				_, err := h.run("", tc.args...)
+				require.ErrorContains(t, err, tc.want)
+				require.Empty(t, h.viewer.navigated)
+			})
+		}
+	})
+
+	t.Run("names the other step when navigation fails across steps", func(t *testing.T) {
+		h := newHarness(t)
+		h.must(plan, "plan", "set")
+		h.must("", "step", "show", "1")
+		h.viewer.navigateEr = fmt.Errorf("outside scope")
+
+		_, err := h.run("", "show", "b.go:6")
+		require.ErrorContains(t, err, "outside scope")
+		require.ErrorContains(t, err, "that line is in step 2; move there with `prguide step show 2`")
+	})
+}
+
+type rexRunner struct {
+	layerState string
+	calls      [][]string
+}
+
+func (r *rexRunner) Run(_ context.Context, _, name string, args ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string{name}, args...))
+	if name == "rex" && len(args) >= 5 && args[0] == "api" && args[4] == "session.view" {
+		return fmt.Appendf(nil, `{"windows":[{"layers":[{"layer_id":"layer-1","state":%q}]}]}`, r.layerState), nil
+	}
+	return nil, nil
+}
+
+func (r *rexRunner) RunInput(ctx context.Context, dir string, _ []byte, name string, args ...string) ([]byte, error) {
+	return r.Run(ctx, dir, name, args...)
+}
+
+func TestChatFocusesAndPrefillsTheGuide(t *testing.T) {
+	runChat := func(t *testing.T, panesJSON, layerState string, args ...string) ([][]string, error) {
+		t.Helper()
+		h := newHarness(t)
+		if panesJSON != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(h.dir, "panes.json"), []byte(panesJSON), 0o644))
+		}
+		rr := &rexRunner{layerState: layerState}
+		var out bytes.Buffer
+		app := &cli.App{
+			Run:       rr,
+			Getenv:    func(k string) string { return h.env[k] },
+			Dir:       h.dir,
+			Stdin:     strings.NewReader(""),
+			Stdout:    &out,
+			Stderr:    &out,
+			NewViewer: func(string) cli.Viewer { return h.viewer },
+		}
+		cmd := app.Command()
+		cmd.SetArgs(append([]string{"chat"}, args...))
+		err := cmd.ExecuteContext(context.Background())
+		return rr.calls, err
+	}
+
+	const floatingPanes = `{"viewer":"v-1","guide":"g-1","guideLayer":"layer-1"}`
+	const splitPanes = `{"viewer":"v-1","guide":"g-1"}`
+
+	t.Run("floating draft handoff shows layer and types without Return", func(t *testing.T) {
+		calls, err := runChat(t, floatingPanes, "minimized", "show", "--draft", "--file", "a.go", "--line", "2")
+		require.NoError(t, err)
+		require.Len(t, calls, 3)
+		require.Equal(t, []string{"rex", "api", "call", "-s", "v-1", "session.resize_layer"}, calls[0][:6])
+		require.Equal(t, []string{"rex", "api", "call", "-s", "v-1", "session.set_layer_state", `{"focus":true,"layer_id":"layer-1","state":"normal"}`}, calls[1])
+		require.Equal(t, []string{"rex", "send", "-b", "g-1", "--", "Draft a comment on a.go:2: "}, calls[2])
+	})
+
+	t.Run("floating draft handoff on old side", func(t *testing.T) {
+		calls, err := runChat(t, floatingPanes, "normal", "show", "--draft", "--file", "a.go", "--line", "1", "--side", "old")
+		require.NoError(t, err)
+		require.Equal(t, []string{"rex", "send", "-b", "g-1", "--", "Draft a comment on a.go:1 (old): "}, calls[len(calls)-1])
+	})
+
+	t.Run("floating ask handoff with file and line or file only", func(t *testing.T) {
+		calls, err := runChat(t, floatingPanes, "minimized", "show", "--file", "a.go", "--line", "2")
+		require.NoError(t, err)
+		require.Equal(t, []string{"rex", "send", "-b", "g-1", "--", "a.go:2: "}, calls[len(calls)-1])
+
+		calls, err = runChat(t, floatingPanes, "minimized", "show", "--file", "a.go")
+		require.NoError(t, err)
+		require.Equal(t, []string{"rex", "send", "-b", "g-1", "--", "a.go: "}, calls[len(calls)-1])
+	})
+
+	t.Run("floating toggle dismisses cleanly without typing", func(t *testing.T) {
+		calls, err := runChat(t, floatingPanes, "normal")
+		require.NoError(t, err)
+		require.Equal(t, [][]string{
+			{"rex", "api", "call", "-s", "v-1", "session.view", "{}"},
+			{"rex", "api", "call", "-s", "v-1", "session.set_layer_state", `{"layer_id":"layer-1","state":"minimized"}`},
+		}, calls)
+	})
+
+	t.Run("split layout focuses guide and types without Return", func(t *testing.T) {
+		calls, err := runChat(t, splitPanes, "", "show", "--draft", "--file", "b.go", "--line", "6")
+		require.NoError(t, err)
+		require.Equal(t, [][]string{
+			{"rex", "focus", "-s", "g-1", "g-1"},
+			{"rex", "send", "-b", "g-1", "--", "Draft a comment on b.go:6: "},
+		}, calls)
+
+		calls, err = runChat(t, splitPanes, "")
+		require.NoError(t, err)
+		require.Equal(t, [][]string{{"rex", "focus", "-s", "g-1", "g-1"}}, calls)
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			panes string
+			args  []string
+			want  string
+		}{
+			{"no guide pane", `{"viewer":"v-1"}`, nil, "this review has no guide pane"},
+			{"hide split guide", splitPanes, []string{"hide"}, "not in a floating pane"},
+			{"hide with prefill", floatingPanes, []string{"hide", "--file", "a.go"}, "cannot pre-fill a prompt while hiding"},
+			{"draft without line", floatingPanes, []string{"--draft", "--file", "a.go"}, "--draft needs --file and --line"},
+			{"line without file", floatingPanes, []string{"--line", "2"}, "--line needs --file"},
+			{"non-positive line", floatingPanes, []string{"--file", "a.go", "--line", "0"}, "--line must be positive"},
+			{"side without line", floatingPanes, []string{"--file", "a.go", "--side", "old"}, "--side needs --line"},
+			{"bad action", floatingPanes, []string{"toggle"}, `"toggle" is not show or hide`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := runChat(t, tc.panes, "minimized", tc.args...)
+				require.ErrorContains(t, err, tc.want)
+			})
+		}
+	})
 }
