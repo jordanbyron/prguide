@@ -191,6 +191,8 @@ const plan = `{"overview":"Adds two and six.","steps":[
 	{"title":"Two","description":"d","changes":[{"path":"a.go"}]},
 	{"title":"Six","description":"d","changes":[{"path":"b.go"}]}]}`
 
+const allClean = `{"a.go":"clean","b.go":"clean"}`
+
 func TestTheGuidesPathThroughAReview(t *testing.T) {
 	h := newHarness(t)
 
@@ -215,7 +217,7 @@ func TestTheGuidesPathThroughAReview(t *testing.T) {
 	_, err := h.run("", "comment", "done")
 	require.ErrorContains(t, err, "finish looking for concerns first")
 
-	out = h.must("", "concern", "done")
+	out = h.must(`{"a.go":"clean","b.go":["k1"]}`, "concern", "done")
 	require.Equal(t, review.Drafting, h.review().Phase)
 	require.Contains(t, out, "six is unchecked")
 	require.Contains(t, out, "Could this be simpler?")
@@ -223,7 +225,7 @@ func TestTheGuidesPathThroughAReview(t *testing.T) {
 	require.Contains(t, out, "prguide comment done")
 	require.NotContains(t, out, "## Look for concerns")
 
-	h.must("needs a test", "comment", "add", "--file", "b.go", "--line", "6")
+	h.must("needs a test", "comment", "add", "--from", "k1")
 	require.Empty(t, h.viewer.bodies(), "the overview shows no notes")
 
 	_, err = h.run("x", "comment", "add", "--file", "missing.go", "--line", "40")
@@ -280,7 +282,7 @@ func TestTheGuideWaitsForASeparateReviewer(t *testing.T) {
 	_, err = h.run("", "comment", "done")
 	require.ErrorContains(t, err, "codex is still reviewing")
 
-	doneOut := h.must("", "concern", "done")
+	doneOut := h.must(`{"a.go":["k1"],"b.go":"clean"}`, "concern", "done")
 	require.Contains(t, doneOut, "You are finished.")
 	require.NotContains(t, doneOut, "## Draft the review comments")
 	require.True(t, h.review().Reviewer.Done)
@@ -1058,7 +1060,7 @@ func TestExistingThreadsReachBothRolesAndNeverGetPosted(t *testing.T) {
 	require.Contains(t, h.must("", "context", "--role", "reviewer"), "existing review threads")
 	planOut := h.must(plan, "plan", "set")
 	require.Contains(t, planOut, "existing review threads")
-	draftOut := h.must("", "concern", "done")
+	draftOut := h.must(allClean, "concern", "done")
 	require.Contains(t, draftOut, "existing review thread already settled")
 
 	// Existing threads are never adopted by sync or submitted with the review.
@@ -1368,7 +1370,7 @@ func TestContextPrintsOnlyTheCurrentPhaseIdempotently(t *testing.T) {
 
 	// Drafting
 	h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--note", "check two")
-	h.must("", "concern", "done")
+	h.must(`{"a.go":["k1"],"b.go":"clean"}`, "concern", "done")
 	first = h.must("", "context")
 	require.Equal(t, first, h.must("", "context"))
 	require.Contains(t, first, "Phase: drafting")
@@ -1424,7 +1426,7 @@ func TestReviewerCanFinishBeforeThePlanIsSaved(t *testing.T) {
 	require.NoError(t, err)
 
 	h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--note", "early finding")
-	h.must("", "concern", "done")
+	h.must(`{"a.go":["k1"],"b.go":"clean"}`, "concern", "done")
 	require.Equal(t, review.Planning, h.review().Phase)
 	require.True(t, h.review().Reviewer.Done)
 	require.Contains(t, h.must("", "context", "--role", "reviewer"), "already finished filing concerns")
@@ -1449,7 +1451,7 @@ func TestDraftingVoiceInlineAndFallback(t *testing.T) {
 		require.NoError(t, os.WriteFile(userVoice, []byte("Short and direct."), 0o644))
 
 		h.must(plan, "plan", "set")
-		out := h.must("", "concern", "done")
+		out := h.must(allClean, "concern", "done")
 		require.Contains(t, out, "How they describe their own review style:\n\nShort and direct.")
 		require.Contains(t, out, "Could this be simpler?")
 	})
@@ -1465,7 +1467,7 @@ func TestDraftingVoiceInlineAndFallback(t *testing.T) {
 			Run:    voiceScripted{},
 			Getenv: func(k string) string { return h.env[k] },
 			Dir:    h.dir,
-			Stdin:  strings.NewReader(""),
+			Stdin:  strings.NewReader(allClean),
 			Stdout: &out,
 			Stderr: &out,
 			NewViewer: func(string) cli.Viewer {
@@ -1492,7 +1494,7 @@ func TestDraftingVoiceInlineAndFallback(t *testing.T) {
 		h.offline = true
 
 		h.must(plan, "plan", "set")
-		out := h.must("", "concern", "done")
+		out := h.must(allClean, "concern", "done")
 		require.Equal(t, review.Drafting, h.review().Phase)
 		require.Contains(t, out, "Short and direct.")
 		require.NotContains(t, out, "No posted review comments were found")
@@ -1523,7 +1525,7 @@ func (s voiceScripted) RunInput(ctx context.Context, dir string, _ []byte, name 
 func TestWrapUpPrintsOnlyApprovedCommentsInline(t *testing.T) {
 	h := newHarness(t)
 	h.must(plan, "plan", "set")
-	h.must("", "concern", "done")
+	h.must(allClean, "concern", "done")
 	h.must("approved text", "comment", "add", "--file", "a.go", "--line", "2")
 	h.must("pending text", "comment", "add", "--file", "b.go", "--line", "6")
 	h.must("", "comment", "done")
@@ -1533,4 +1535,161 @@ func TestWrapUpPrintsOnlyApprovedCommentsInline(t *testing.T) {
 	require.Contains(t, out, "1 comments approved to post, 1 pending.")
 	require.Contains(t, out, "approved text")
 	require.NotContains(t, out, "pending text")
+}
+
+func TestConcernDoneRequiresCoverageManifest(t *testing.T) {
+	t.Run("refuses missing, malformed, and incomplete manifests", func(t *testing.T) {
+		h := newHarness(t)
+		h.must(plan, "plan", "set")
+		h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--severity", "medium", "--note", "six is unchecked")
+
+		cases := []struct {
+			name    string
+			stdin   string
+			args    []string
+			tty     bool
+			wantErr string
+		}{
+			{"empty stdin", "", []string{"concern", "done"}, false, "no coverage manifest given"},
+			{"tty without file", "", []string{"concern", "done"}, true, "no coverage manifest given"},
+			{"invalid json", "{nope", []string{"concern", "done"}, false, "not the JSON prguide expects"},
+			{"null json", "null", []string{"concern", "done"}, false, "must be a JSON object"},
+			{"missing changed file", `{"b.go":["k1"]}`, []string{"concern", "done"}, false, "missing changed file: a.go"},
+			{"filed concern omitted", `{"a.go":"clean","b.go":"clean"}`, []string{"concern", "done"}, false, "b.go has filed concerns not listed in coverage: k1"},
+			{"unknown file", `{"a.go":"clean","b.go":["k1"],"c.go":"clean"}`, []string{"concern", "done"}, false, "c.go is not in the diff"},
+			{"both flag and arg", "", []string{"concern", "done", "--file", "a.json", "b.json"}, false, "either --file or a file argument, not both"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h.tty = tc.tty
+				_, err := h.run(tc.stdin, tc.args...)
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Equal(t, review.Reviewing, h.review().Phase)
+			})
+		}
+	})
+
+	t.Run("accepts manifest via --file and positional arg", func(t *testing.T) {
+		for _, mode := range []string{"flag", "arg"} {
+			t.Run(mode, func(t *testing.T) {
+				h := newHarness(t)
+				h.must(plan, "plan", "set")
+				manifestPath := filepath.Join(t.TempDir(), "coverage.json")
+				require.NoError(t, os.WriteFile(manifestPath, []byte(allClean), 0o644))
+
+				var args []string
+				if mode == "flag" {
+					args = []string{"concern", "done", "--file", manifestPath}
+				} else {
+					args = []string{"concern", "done", manifestPath}
+				}
+				out := h.must("", args...)
+				require.Equal(t, review.Drafting, h.review().Phase)
+				require.Contains(t, out, "## Draft the review comments")
+			})
+		}
+	})
+
+	t.Run("single-agent concern list --wait does not bypass concern done", func(t *testing.T) {
+		h := newHarness(t)
+		h.must(plan, "plan", "set")
+		h.must("", "concern", "list", "--wait")
+		require.Equal(t, review.Reviewing, h.review().Phase)
+	})
+
+	t.Run("separate reviewer must cover every changed file before done", func(t *testing.T) {
+		h := newHarness(t)
+		_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+			r.Reviewer.Harness = "codex"
+			return nil
+		})
+		require.NoError(t, err)
+
+		_, err = h.run(`{"a.go":"clean"}`, "concern", "done")
+		require.ErrorContains(t, err, "missing changed file: b.go")
+		require.False(t, h.review().Reviewer.Done)
+
+		h.must(allClean, "concern", "done")
+		require.True(t, h.review().Reviewer.Done)
+	})
+}
+
+func TestConcernAddEnforcesLensesAndDepth(t *testing.T) {
+	h := newHarness(t)
+	_, err := review.Store{Dir: h.dir}.Update(func(r *review.Review) error {
+		r.Lenses = []string{"bugs"}
+		r.Depth = "quick"
+		return nil
+	})
+	require.NoError(t, err)
+	h.must(plan, "plan", "set")
+
+	_, err = h.run("", "concern", "add", "--file", "a.go", "--line", "2", "--severity", "low", "--note", "nit")
+	require.ErrorContains(t, err, "quick depth does not accept low-severity concerns")
+
+	_, err = h.run("", "concern", "add", "--file", "a.go", "--line", "2", "--kind", "design", "--severity", "medium", "--note", "rename")
+	require.ErrorContains(t, err, "design concerns are outside this review's lenses (bugs)")
+
+	_, err = h.run("", "concern", "add", "--file", "a.go", "--line", "2", "--kind", "design", "--severity", "medium", "--blocking", "--note", "rename")
+	require.ErrorContains(t, err, "--blocking is only for high-severity merge blockers")
+
+	out := h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--kind", "design", "--severity", "high", "--blocking", "--note", "breaks public contract")
+	require.Contains(t, out, "[design, high, blocking]")
+	require.Len(t, h.review().Concerns, 1)
+	require.True(t, h.review().Concerns[0].Blocking)
+}
+
+func TestDraftingAccountingAndConcernDismiss(t *testing.T) {
+	h := newHarness(t)
+	h.must(plan, "plan", "set")
+	h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--severity", "high", "--note", "two can panic")
+	h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--severity", "medium", "--note", "six may wrap")
+	h.must("", "concern", "add", "--file", "b.go", "--line", "6", "--severity", "medium", "--note", "check rollout config")
+	h.must("", "concern", "add", "--file", "a.go", "--line", "2", "--severity", "low", "--note", "minor naming")
+	h.must(`{"a.go":["k1","k4"],"b.go":["k2","k3"]}`, "concern", "done")
+
+	// All three high/medium concerns block comment done; low concern k4 does not.
+	_, err := h.run("", "comment", "done")
+	require.ErrorContains(t, err, "k1")
+	require.ErrorContains(t, err, "k2")
+	require.ErrorContains(t, err, "k3")
+	require.NotContains(t, err.Error(), "k4")
+	require.Equal(t, review.Drafting, h.review().Phase)
+
+	// Link k1 with --from; verify ConcernID is saved.
+	h.must("guard against nil here", "comment", "add", "--from", "k1")
+	require.Equal(t, "k1", h.review().Comments[0].ConcernID)
+
+	// Dismiss k2 without keeping it: hidden from viewer and step output, visible in concern list.
+	h.must("", "step", "show", "2")
+	require.ElementsMatch(t, []string{"six may wrap", "check rollout config"}, h.viewer.bodies())
+
+	_, err = h.run("", "concern", "dismiss", "k2", "--reason", "")
+	require.ErrorContains(t, err, "give a reason")
+
+	out := h.must("", "concern", "dismiss", "k2", "--reason", "guarded by caller")
+	require.Contains(t, out, "Dismissed k2 (guarded by caller)")
+	require.Equal(t, []string{"check rollout config"}, h.viewer.bodies(), "dismissed concern leaves the viewer")
+	stepOut := h.must("", "step", "show", "2")
+	require.NotContains(t, stepOut, "six may wrap")
+	require.Contains(t, stepOut, "check rollout config")
+	listOut := h.must("", "concern", "list")
+	require.Contains(t, listOut, "k2 [bug, medium, dismissed]")
+	require.Contains(t, listOut, "(reason: guarded by caller)")
+
+	// k3 is still unaddressed.
+	_, err = h.run("", "comment", "done")
+	require.ErrorContains(t, err, "k3")
+	require.NotContains(t, err.Error(), "k1")
+	require.NotContains(t, err.Error(), "k2")
+
+	// Keep k3 as an inline note without drafting a comment.
+	out = h.must("", "concern", "dismiss", "k3", "--keep", "--reason", "heads-up for reviewer only")
+	require.Contains(t, out, "Kept k3 as a note (heads-up for reviewer only)")
+	require.Equal(t, []string{"check rollout config"}, h.viewer.bodies(), "kept concern stays visible in the viewer")
+
+	// Every high and medium concern is now accounted for; k4 (low) does not block.
+	out = h.must("", "comment", "done")
+	require.Equal(t, review.Walkthrough, h.review().Phase)
+	require.Contains(t, out, "## Walkthrough")
 }

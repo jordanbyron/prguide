@@ -3,7 +3,10 @@
 package review
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,6 +43,7 @@ type Review struct {
 	// Nits says the current step's minor concerns are unfolded.
 	Nits     bool      `json:"nits,omitempty"`
 	Concerns []Concern `json:"concerns"`
+	Coverage Coverage  `json:"coverage,omitempty"`
 	Comments []Comment `json:"comments"`
 	Reviewer Reviewer  `json:"reviewer"`
 	// Lenses are what the person asked the review to look for, and Depth how
@@ -213,9 +217,67 @@ type Concern struct {
 	// Kind is bug, design or question; empty means bug.
 	Kind     string `json:"kind,omitempty"`
 	Severity string `json:"severity,omitempty"`
+	// Blocking marks a high-severity merge blocker filed outside the chosen lenses.
+	Blocking bool   `json:"blocking,omitempty"`
 	Source   string `json:"source,omitempty"`
 	Step     int    `json:"step,omitempty"`
 	NoteID   string `json:"noteId,omitempty"`
+	// Dismissed records why this concern was resolved without a review comment.
+	// A dismissed concern stays out of the walkthrough unless Kept is true, in
+	// which case it stays visible as a note for the person reviewing.
+	Dismissed string `json:"dismissed,omitempty"`
+	Kept      bool   `json:"kept,omitempty"`
+}
+
+// Coverage maps every changed file in the diff to the concerns filed on it or
+// a short note saying why it is clean.
+type Coverage map[string]FileCoverage
+
+// FileCoverage records that one changed file was reviewed, either by naming
+// the concerns filed on it or with a short clean note.
+type FileCoverage struct {
+	Concerns []string `json:"concerns,omitempty"`
+	Note     string   `json:"note,omitempty"`
+}
+
+// UnmarshalJSON accepts a note string ("clean"), an array of concern IDs
+// (["k1"]), or an object ({"concerns": [...], "note": "..."}).
+func (fc *FileCoverage) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("empty coverage entry")
+	}
+	switch trimmed[0] {
+	case '"':
+		var note string
+		if err := json.Unmarshal(trimmed, &note); err != nil {
+			return err
+		}
+		*fc = FileCoverage{Note: note}
+		return nil
+	case '[':
+		var ids []string
+		if err := json.Unmarshal(trimmed, &ids); err != nil {
+			return err
+		}
+		*fc = FileCoverage{Concerns: ids}
+		return nil
+	case '{':
+		type rawFileCoverage struct {
+			Concerns []string `json:"concerns,omitempty"`
+			Note     string   `json:"note,omitempty"`
+		}
+		var raw rawFileCoverage
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&raw); err != nil {
+			return err
+		}
+		*fc = FileCoverage(raw)
+		return nil
+	default:
+		return fmt.Errorf("coverage entry must be a note string, an array of concern IDs, or an object")
+	}
 }
 
 // Reviewer is the separate agent that reads the code for concerns, when the
@@ -242,6 +304,8 @@ type Comment struct {
 	OffDiff bool   `json:"offDiff,omitempty"`
 	Step    int    `json:"step,omitempty"`
 	NoteID  string `json:"noteId,omitempty"`
+	// ConcernID links a comment drafted with --from back to its concern.
+	ConcernID string `json:"concernId,omitempty"`
 	// Origin is the viewer note this comment was adopted from, when the person
 	// wrote it in the viewer. It outlives NoteID so a note is adopted once.
 	Origin string `json:"origin,omitempty"`
@@ -346,15 +410,130 @@ func (r *Review) SetPlan(plan Plan, files []diff.File) error {
 	return nil
 }
 
-// FinishReviewing moves a review from reviewing to drafting once all concerns
-// have been filed. Calling it once drafting or walkthrough has begun is a
-// no-op.
-func (r *Review) FinishReviewing() error {
+func diffFilePath(f diff.File) string {
+	if f.Path != "" {
+		return f.Path
+	}
+	return f.OldPath
+}
+
+func (r *Review) validateCoverage(coverage Coverage, files []diff.File) (Coverage, error) {
+	concernByID := make(map[string]Concern, len(r.Concerns))
+	activeByPath := map[string][]string{}
+	for _, c := range r.Concerns {
+		concernByID[c.ID] = c
+		if c.Dismissed == "" {
+			activeByPath[c.Path] = append(activeByPath[c.Path], c.ID)
+		}
+	}
+	known := make(map[string]bool, len(files))
+	normalized := make(Coverage, len(files))
+	var problems []string
+	for _, f := range files {
+		path := diffFilePath(f)
+		known[path] = true
+		entry, ok := coverage[path]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("missing changed file: %s", path))
+			continue
+		}
+		note := strings.TrimSpace(entry.Note)
+		var ids []string
+		listed := map[string]bool{}
+		for _, rawID := range entry.Concerns {
+			id := strings.TrimSpace(rawID)
+			if id == "" {
+				problems = append(problems, fmt.Sprintf("%s has an empty concern id", path))
+				continue
+			}
+			c, exists := concernByID[id]
+			if !exists {
+				problems = append(problems, fmt.Sprintf("%s: no concern %s", path, id))
+				continue
+			}
+			if c.Path != path {
+				problems = append(problems, fmt.Sprintf("%s: concern %s is on %s, not %s", path, id, c.Path, path))
+				continue
+			}
+			if !listed[id] {
+				listed[id] = true
+				ids = append(ids, id)
+			}
+		}
+		if len(entry.Concerns) == 0 && note == "" {
+			problems = append(problems, fmt.Sprintf("%s has no concerns or clean note", path))
+			continue
+		}
+		var unlisted []string
+		for _, id := range activeByPath[path] {
+			if !listed[id] {
+				unlisted = append(unlisted, id)
+			}
+		}
+		if len(unlisted) > 0 {
+			problems = append(problems, fmt.Sprintf("%s has filed concerns not listed in coverage: %s", path, strings.Join(unlisted, ", ")))
+		}
+		normalized[path] = FileCoverage{Concerns: ids, Note: note}
+	}
+	for _, path := range slices.Sorted(maps.Keys(coverage)) {
+		if !known[path] {
+			problems = append(problems, fmt.Sprintf("%s is not in the diff", path))
+		}
+	}
+	if len(problems) > 0 {
+		return nil, fmt.Errorf("coverage manifest was not accepted:\n  - %s", strings.Join(problems, "\n  - "))
+	}
+	return normalized, nil
+}
+
+// FinishReviewer validates coverage for a separate reviewer agent and marks it
+// done. A reviewer may finish before the guide saves a plan, so steps are not
+// required yet.
+func (r *Review) FinishReviewer(coverage Coverage, files []diff.File) error {
+	if r.Phase == Submitted {
+		return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
+	}
+	normalized, err := r.validateCoverage(coverage, files)
+	if err != nil {
+		return err
+	}
+	r.Coverage = normalized
+	r.Reviewer.Done = true
+	return nil
+}
+
+// FinishReviewing validates coverage and moves a review from reviewing to
+// drafting once all concerns have been filed. Calling it once drafting or
+// walkthrough has begun leaves the phase as it is.
+func (r *Review) FinishReviewing(coverage Coverage, files []diff.File) error {
 	if r.Phase == Submitted {
 		return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
 	}
 	if r.Phase == Planning || len(r.Steps) == 0 {
 		return fmt.Errorf("the review has no plan yet")
+	}
+	normalized, err := r.validateCoverage(coverage, files)
+	if err != nil {
+		return err
+	}
+	r.Coverage = normalized
+	if r.Phase == Reviewing {
+		r.Phase = Drafting
+	}
+	return nil
+}
+
+// AdvanceFromReviewer moves a two-agent review from reviewing to drafting once
+// the separate reviewer has finished.
+func (r *Review) AdvanceFromReviewer() error {
+	if r.Phase == Submitted {
+		return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
+	}
+	if r.Phase == Planning || len(r.Steps) == 0 {
+		return fmt.Errorf("the review has no plan yet")
+	}
+	if r.Reviewer.Harness != "" && !r.Reviewer.Done {
+		return fmt.Errorf("%s is still reviewing: wait for it with `prguide concern list --wait`", r.Reviewer.Harness)
 	}
 	if r.Phase == Reviewing {
 		r.Phase = Drafting
@@ -362,9 +541,31 @@ func (r *Review) FinishReviewing() error {
 	return nil
 }
 
-// FinishDrafting moves a review from drafting to walkthrough once the initial
-// comments are ready for the person to read. Calling it when already in the
-// walkthrough is a no-op.
+// UnaddressedConcerns returns the high- and medium-severity concerns that have
+// neither a linked comment nor an explicit dismissal.
+func (r *Review) UnaddressedConcerns() []Concern {
+	linked := map[string]bool{}
+	for _, c := range r.Comments {
+		if c.ConcernID != "" {
+			linked[c.ConcernID] = true
+		}
+	}
+	var missing []Concern
+	for _, c := range r.Concerns {
+		if c.Severity != "high" && c.Severity != "medium" {
+			continue
+		}
+		if linked[c.ID] || c.Dismissed != "" {
+			continue
+		}
+		missing = append(missing, c)
+	}
+	return missing
+}
+
+// FinishDrafting moves a review from drafting to walkthrough once every high-
+// and medium-severity concern has been turned into a comment, dismissed or
+// removed. Calling it when already in the walkthrough is a no-op.
 func (r *Review) FinishDrafting() error {
 	if r.Phase == Submitted {
 		return fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
@@ -381,6 +582,14 @@ func (r *Review) FinishDrafting() error {
 	case WrapUp:
 		return fmt.Errorf("the review is already wrapping up")
 	case Drafting:
+		if unaddressed := r.UnaddressedConcerns(); len(unaddressed) > 0 {
+			ids := make([]string, 0, len(unaddressed))
+			for _, c := range unaddressed {
+				ids = append(ids, fmt.Sprintf("%s (%s, %s:%d)", c.ID, c.Severity, c.Path, c.Line))
+			}
+			return fmt.Errorf("cannot finish drafting with unaddressed concerns:\n  - %s\nDraft a comment with `prguide comment add --from ID`, dismiss with `prguide concern dismiss ID --reason \"...\"`, or remove with `prguide concern rm ID`",
+				strings.Join(ids, "\n  - "))
+		}
 		r.Phase = Walkthrough
 	}
 	return nil
@@ -520,9 +729,20 @@ func (r *Review) AddComment(c Comment, files []diff.File) (Comment, error) {
 	if c.Side == "" {
 		c.Side = diff.New
 	}
+	concernIdx := -1
+	if c.ConcernID != "" {
+		concernIdx = slices.IndexFunc(r.Concerns, func(k Concern) bool { return k.ID == c.ConcernID })
+		if concernIdx < 0 {
+			return Comment{}, fmt.Errorf("no concern %s", c.ConcernID)
+		}
+	}
 	offDiff, err := CheckRange(files, c.Path, c.Side, c.StartLine, c.Line)
 	if err != nil {
 		return Comment{}, err
+	}
+	if concernIdx >= 0 {
+		r.Concerns[concernIdx].Dismissed = ""
+		r.Concerns[concernIdx].Kept = false
 	}
 	r.LastID++
 	c.ID = fmt.Sprintf("c%d", r.LastID)
@@ -563,7 +783,27 @@ var Depths = []string{"quick", "standard", "deep"}
 // something only the author can answer. The empty kind is a bug.
 var ConcernKinds = []string{"", "bug", "design", "question"}
 
-// AddConcern records a concern on a line the diff shows.
+// ConcernSeverities are how urgently a concern needs attention.
+var ConcernSeverities = []string{"", "high", "medium", "low", "nit"}
+
+var builtinKindLens = map[string]string{
+	"":         "bugs",
+	"bug":      "bugs",
+	"design":   "design",
+	"question": "questions",
+}
+
+func allBuiltinLenses(lenses []string) bool {
+	for _, lens := range lenses {
+		if lens != "bugs" && lens != "design" && lens != "questions" {
+			return false
+		}
+	}
+	return true
+}
+
+// AddConcern records a concern on a line the diff shows, enforcing the
+// review's chosen depth and lenses.
 func (r *Review) AddConcern(c Concern, files []diff.File) (Concern, error) {
 	if strings.TrimSpace(c.Note) == "" {
 		return Concern{}, fmt.Errorf("the concern has no note")
@@ -573,6 +813,26 @@ func (r *Review) AddConcern(c Concern, files []diff.File) (Concern, error) {
 	}
 	if !slices.Contains(ConcernKinds, c.Kind) {
 		return Concern{}, fmt.Errorf("%q is not a kind of concern: use %s", c.Kind, strings.Join(ConcernKinds[1:], ", "))
+	}
+	if !slices.Contains(ConcernSeverities, c.Severity) {
+		return Concern{}, fmt.Errorf("%q is not a severity: use high, medium, low", c.Severity)
+	}
+	if r.Depth == "quick" && c.Nit() {
+		return Concern{}, fmt.Errorf("quick depth does not accept %s-severity concerns: drop it, or raise the severity if it should hold up the merge", c.Severity)
+	}
+	if c.Blocking && c.Severity != "high" {
+		return Concern{}, fmt.Errorf("--blocking is only for high-severity merge blockers: pass --severity high or drop the concern")
+	}
+	if len(r.Lenses) > 0 && allBuiltinLenses(r.Lenses) {
+		lens := builtinKindLens[c.Kind]
+		if !slices.Contains(r.Lenses, lens) && !c.Blocking {
+			kindName := c.Kind
+			if kindName == "" {
+				kindName = "bug"
+			}
+			return Concern{}, fmt.Errorf("%s concerns are outside this review's lenses (%s): drop it, or pass --blocking with --severity high if merging without knowing it would be a mistake",
+				kindName, strings.Join(r.Lenses, ", "))
+		}
 	}
 	if c.Kind == "bug" {
 		c.Kind = ""
@@ -585,6 +845,27 @@ func (r *Review) AddConcern(c Concern, files []diff.File) (Concern, error) {
 	c.Step = r.StepAt(files, c.Path, c.Side, c.Line)
 	r.Concerns = append(r.Concerns, c)
 	return c, nil
+}
+
+// DismissConcern resolves a concern without drafting a comment for the author.
+// By default a dismissed concern stays out of the walkthrough; keep leaves it
+// visible inline as a note for the person reviewing.
+func (r *Review) DismissConcern(id, reason string, keep bool) (Concern, error) {
+	if r.Phase == Submitted {
+		return Concern{}, fmt.Errorf("this review was already submitted: %s", r.ReviewURL)
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return Concern{}, fmt.Errorf("give a reason for dismissing %s", id)
+	}
+	for i := range r.Concerns {
+		if r.Concerns[i].ID == id {
+			r.Concerns[i].Dismissed = reason
+			r.Concerns[i].Kept = keep
+			return r.Concerns[i], nil
+		}
+	}
+	return Concern{}, fmt.Errorf("no concern %s", id)
 }
 
 // RemoveConcern drops the concern with id and returns it.
@@ -690,7 +971,13 @@ func (r *Review) browsing() bool {
 // the overview stays clear.
 // A nit stays folded away until the person asks for the step's nits.
 func (r *Review) ShowsConcern(c Concern) bool {
-	return r.browsing() && r.Current > 0 && c.Step == r.Current && (r.Nits || !c.Nit())
+	return !c.Hidden() && r.browsing() && r.Current > 0 && c.Step == r.Current && (r.Nits || !c.Nit())
+}
+
+// Hidden reports whether a concern was dismissed and should stay out of the
+// walkthrough.
+func (c Concern) Hidden() bool {
+	return c.Dismissed != "" && !c.Kept
 }
 
 // Nit reports whether the concern is minor enough to fold away.

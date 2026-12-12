@@ -302,7 +302,7 @@ func printStep(w io.Writer, r *review.Review, number int) {
 		write(w, "  %s\n", changeLine(ch))
 	}
 	for _, c := range r.Concerns {
-		if c.Step == number {
+		if c.Step == number && !c.Hidden() {
 			write(w, "  %s\n", concernLine(c))
 		}
 	}

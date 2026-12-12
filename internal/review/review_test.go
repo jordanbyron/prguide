@@ -1,6 +1,7 @@
 package review_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -423,11 +424,18 @@ func TestStoreLoadsLegacyReviewWithoutContextOrCommits(t *testing.T) {
 	require.False(t, r.Steps[0].Changes[0].Test)
 }
 
+func cleanCoverage() review.Coverage {
+	return review.Coverage{
+		"a.go": {Note: "clean"},
+		"b.go": {Note: "clean"},
+	}
+}
+
 func TestPhaseTransitions(t *testing.T) {
 	t.Run("prep phases advance in order", func(t *testing.T) {
 		r := &review.Review{Phase: review.Planning}
 		require.True(t, r.Phase.InPrep())
-		require.ErrorContains(t, r.FinishReviewing(), "no plan yet")
+		require.ErrorContains(t, r.FinishReviewing(cleanCoverage(), files(t)), "no plan yet")
 		require.ErrorContains(t, r.FinishDrafting(), "no plan yet")
 		require.ErrorContains(t, r.StartWrapUp(), "no plan yet")
 
@@ -438,11 +446,11 @@ func TestPhaseTransitions(t *testing.T) {
 		require.True(t, r.Phase.InPrep())
 		require.ErrorContains(t, r.FinishDrafting(), "finish looking for concerns first")
 
-		require.NoError(t, r.FinishReviewing())
+		require.NoError(t, r.FinishReviewing(cleanCoverage(), files(t)))
 		require.Equal(t, review.Drafting, r.Phase)
 		require.True(t, r.Phase.InPrep())
 		// Idempotent once already drafting.
-		require.NoError(t, r.FinishReviewing())
+		require.NoError(t, r.FinishReviewing(cleanCoverage(), files(t)))
 		require.Equal(t, review.Drafting, r.Phase)
 
 		require.NoError(t, r.FinishDrafting())
@@ -450,7 +458,7 @@ func TestPhaseTransitions(t *testing.T) {
 		require.False(t, r.Phase.InPrep())
 		// Idempotent once already in walkthrough, and FinishReviewing does not regress it.
 		require.NoError(t, r.FinishDrafting())
-		require.NoError(t, r.FinishReviewing())
+		require.NoError(t, r.FinishReviewing(cleanCoverage(), files(t)))
 		require.Equal(t, review.Walkthrough, r.Phase)
 
 		require.NoError(t, r.StartWrapUp())
@@ -463,7 +471,7 @@ func TestPhaseTransitions(t *testing.T) {
 			step("all", review.PlanChange{Path: "a.go"}, review.PlanChange{Path: "b.go"}),
 		}}
 		r := planned(t)
-		require.NoError(t, r.FinishReviewing())
+		require.NoError(t, r.FinishReviewing(cleanCoverage(), files(t)))
 		require.NoError(t, r.FinishDrafting())
 		require.Equal(t, review.Walkthrough, r.Phase)
 
@@ -476,7 +484,9 @@ func TestPhaseTransitions(t *testing.T) {
 
 		r.Phase, r.ReviewURL = review.Submitted, "https://example.test/review/1"
 		require.ErrorContains(t, r.SetPlan(p, files(t)), "already submitted")
-		require.ErrorContains(t, r.FinishReviewing(), "already submitted")
+		require.ErrorContains(t, r.FinishReviewing(cleanCoverage(), files(t)), "already submitted")
+		require.ErrorContains(t, r.FinishReviewer(cleanCoverage(), files(t)), "already submitted")
+		require.ErrorContains(t, r.AdvanceFromReviewer(), "already submitted")
 		require.ErrorContains(t, r.FinishDrafting(), "already submitted")
 		require.ErrorContains(t, r.StartWrapUp(), "already submitted")
 	})
@@ -493,5 +503,311 @@ func TestPhaseTransitions(t *testing.T) {
 		require.NoError(t, r.Go("1"))
 		require.Equal(t, 1, r.Current)
 		require.Equal(t, review.Reviewing, r.Phase)
+	})
+}
+
+func TestCoverageValidation(t *testing.T) {
+	cases := []struct {
+		name     string
+		concerns []review.Concern
+		raw      string
+		wantErr  []string
+	}{
+		{
+			name: "all files clean",
+			raw:  `{"a.go": "clean", "b.go": "clean: test fixture"}`,
+		},
+		{
+			name:     "concerns listed as array and clean note",
+			concerns: []review.Concern{{Path: "b.go", Line: 6, Note: "six is unchecked"}},
+			raw:      `{"a.go": "clean", "b.go": ["k1"]}`,
+		},
+		{
+			name:     "object form accepted",
+			concerns: []review.Concern{{Path: "b.go", Line: 6, Note: "six is unchecked"}},
+			raw:      `{"a.go": {"note": "clean"}, "b.go": {"concerns": ["k1"], "note": "checked rest"}}`,
+		},
+		{
+			name:    "missing one changed file",
+			raw:     `{"a.go": "clean"}`,
+			wantErr: []string{"missing changed file: b.go"},
+		},
+		{
+			name:    "missing all changed files",
+			raw:     `{}`,
+			wantErr: []string{"missing changed file: a.go", "missing changed file: b.go"},
+		},
+		{
+			name:    "unknown file not in diff",
+			raw:     `{"a.go": "clean", "b.go": "clean", "c.go": "clean"}`,
+			wantErr: []string{"c.go is not in the diff"},
+		},
+		{
+			name:    "empty note or empty array",
+			raw:     `{"a.go": "  ", "b.go": []}`,
+			wantErr: []string{"a.go has no concerns or clean note", "b.go has no concerns or clean note"},
+		},
+		{
+			name:    "unknown concern id",
+			raw:     `{"a.go": ["k9"], "b.go": "clean"}`,
+			wantErr: []string{"a.go: no concern k9"},
+		},
+		{
+			name:     "concern on wrong file",
+			concerns: []review.Concern{{Path: "b.go", Line: 6, Note: "six is unchecked"}},
+			raw:      `{"a.go": ["k1"], "b.go": "clean"}`,
+			wantErr:  []string{"a.go: concern k1 is on b.go, not a.go", "b.go has filed concerns not listed in coverage: k1"},
+		},
+		{
+			name:     "filed concern omitted when file marked clean",
+			concerns: []review.Concern{{Path: "b.go", Line: 6, Note: "six is unchecked"}},
+			raw:      `{"a.go": "clean", "b.go": "clean"}`,
+			wantErr:  []string{"b.go has filed concerns not listed in coverage: k1"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := planned(t)
+			for _, c := range tc.concerns {
+				_, err := r.AddConcern(c, files(t))
+				require.NoError(t, err)
+			}
+			var cov review.Coverage
+			require.NoError(t, json.Unmarshal([]byte(tc.raw), &cov))
+			err := r.FinishReviewing(cov, files(t))
+			if len(tc.wantErr) > 0 {
+				for _, want := range tc.wantErr {
+					require.ErrorContains(t, err, want)
+				}
+				require.Equal(t, review.Reviewing, r.Phase)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, review.Drafting, r.Phase)
+			require.Len(t, r.Coverage, 2)
+		})
+	}
+
+	t.Run("invalid entry json types fail decode", func(t *testing.T) {
+		for _, raw := range []string{`{"a.go": 123}`, `{"a.go": null}`, `{"a.go": {"status": "clean"}}`} {
+			var cov review.Coverage
+			require.Error(t, json.Unmarshal([]byte(raw), &cov))
+		}
+	})
+
+	t.Run("coverage round-trips through store", func(t *testing.T) {
+		store := review.Store{Dir: t.TempDir()}
+		r := planned(t)
+		_, err := r.AddConcern(review.Concern{Path: "b.go", Line: 6, Note: "six"}, files(t))
+		require.NoError(t, err)
+		cov := review.Coverage{"a.go": {Note: "clean"}, "b.go": {Concerns: []string{"k1"}}}
+		require.NoError(t, r.FinishReviewing(cov, files(t)))
+		require.NoError(t, store.Create(r))
+
+		loaded, err := store.Load()
+		require.NoError(t, err)
+		require.Equal(t, cov, loaded.Coverage)
+	})
+
+	t.Run("separate reviewer validates coverage before plan exists", func(t *testing.T) {
+		r := &review.Review{Phase: review.Planning, Reviewer: review.Reviewer{Harness: "codex"}}
+		require.ErrorContains(t, r.FinishReviewer(review.Coverage{"a.go": {Note: "clean"}}, files(t)), "missing changed file: b.go")
+		require.False(t, r.Reviewer.Done)
+
+		require.NoError(t, r.FinishReviewer(cleanCoverage(), files(t)))
+		require.True(t, r.Reviewer.Done)
+		require.Equal(t, review.Planning, r.Phase)
+	})
+}
+
+func TestAddConcernEnforcesLensesAndDepth(t *testing.T) {
+	cases := []struct {
+		name    string
+		lenses  []string
+		depth   string
+		concern review.Concern
+		wantErr string
+	}{
+		{
+			name:    "quick depth refuses low severity",
+			lenses:  []string{"bugs", "design", "questions"},
+			depth:   "quick",
+			concern: review.Concern{Path: "a.go", Line: 2, Note: "minor", Severity: "low"},
+			wantErr: "quick depth does not accept low-severity concerns",
+		},
+		{
+			name:    "quick depth refuses nit severity",
+			lenses:  []string{"bugs"},
+			depth:   "quick",
+			concern: review.Concern{Path: "a.go", Line: 2, Note: "minor", Severity: "nit"},
+			wantErr: "quick depth does not accept nit-severity concerns",
+		},
+		{
+			name:    "quick depth accepts medium severity",
+			lenses:  []string{"bugs"},
+			depth:   "quick",
+			concern: review.Concern{Path: "a.go", Line: 2, Note: "risky", Severity: "medium"},
+		},
+		{
+			name:    "standard depth accepts low severity",
+			lenses:  []string{"bugs"},
+			depth:   "standard",
+			concern: review.Concern{Path: "a.go", Line: 2, Note: "nit", Severity: "low"},
+		},
+		{
+			name:    "empty depth defaults gracefully and accepts low severity",
+			concern: review.Concern{Path: "a.go", Line: 2, Note: "nit", Severity: "low"},
+		},
+		{
+			name:    "invalid severity refused",
+			concern: review.Concern{Path: "a.go", Line: 2, Note: "x", Severity: "critical"},
+			wantErr: `"critical" is not a severity`,
+		},
+		{
+			name:    "out of lens design refused",
+			lenses:  []string{"bugs"},
+			depth:   "standard",
+			concern: review.Concern{Path: "a.go", Line: 2, Kind: "design", Severity: "medium", Note: "rename"},
+			wantErr: "design concerns are outside this review's lenses (bugs)",
+		},
+		{
+			name:    "out of lens bug refused",
+			lenses:  []string{"design", "questions"},
+			depth:   "standard",
+			concern: review.Concern{Path: "a.go", Line: 2, Kind: "bug", Severity: "high", Note: "nil deref"},
+			wantErr: "bug concerns are outside this review's lenses (design, questions)",
+		},
+		{
+			name:    "out of lens empty kind treated as bug and refused",
+			lenses:  []string{"questions"},
+			depth:   "standard",
+			concern: review.Concern{Path: "a.go", Line: 2, Severity: "high", Note: "nil deref"},
+			wantErr: "bug concerns are outside this review's lenses (questions)",
+		},
+		{
+			name:    "blocking requires high severity",
+			lenses:  []string{"design"},
+			depth:   "standard",
+			concern: review.Concern{Path: "a.go", Line: 2, Kind: "bug", Severity: "medium", Blocking: true, Note: "risk"},
+			wantErr: "--blocking is only for high-severity merge blockers",
+		},
+		{
+			name:    "blocking with high severity escapes lens check",
+			lenses:  []string{"design"},
+			depth:   "quick",
+			concern: review.Concern{Path: "a.go", Line: 2, Kind: "bug", Severity: "high", Blocking: true, Note: "data loss"},
+		},
+		{
+			name:    "empty lenses defaults gracefully and accepts any kind",
+			concern: review.Concern{Path: "a.go", Line: 2, Kind: "question", Severity: "medium", Note: "why?"},
+		},
+		{
+			name:    "custom lens allows built-in kinds",
+			lenses:  []string{"rails"},
+			depth:   "standard",
+			concern: review.Concern{Path: "a.go", Line: 2, Kind: "bug", Severity: "medium", Note: "N+1 query"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := planned(t)
+			r.Lenses, r.Depth = tc.lenses, tc.depth
+			added, err := r.AddConcern(tc.concern, files(t))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Empty(t, r.Concerns)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.concern.Blocking, added.Blocking)
+		})
+	}
+}
+
+func TestDraftingAccountingAndDismissConcern(t *testing.T) {
+	t.Run("unaddressed high and medium concerns block FinishDrafting", func(t *testing.T) {
+		r := planned(t)
+		kHigh, err := r.AddConcern(review.Concern{Path: "a.go", Line: 2, Severity: "high", Note: "crash"}, files(t))
+		require.NoError(t, err)
+		kMed, err := r.AddConcern(review.Concern{Path: "b.go", Line: 6, Severity: "medium", Note: "edge case"}, files(t))
+		require.NoError(t, err)
+		_, err = r.AddConcern(review.Concern{Path: "a.go", Line: 2, Severity: "low", Note: "nit"}, files(t))
+		require.NoError(t, err)
+		require.NoError(t, r.FinishReviewing(review.Coverage{
+			"a.go": {Concerns: []string{"k1", "k3"}},
+			"b.go": {Concerns: []string{"k2"}},
+		}, files(t)))
+
+		err = r.FinishDrafting()
+		require.ErrorContains(t, err, kHigh.ID)
+		require.ErrorContains(t, err, kMed.ID)
+		require.NotContains(t, err.Error(), "k3")
+		require.Equal(t, review.Drafting, r.Phase)
+
+		// Link kHigh via a drafted comment.
+		c, err := r.AddComment(review.Comment{Path: "a.go", Line: 2, Body: "fix crash", ConcernID: kHigh.ID}, files(t))
+		require.NoError(t, err)
+		require.Equal(t, kHigh.ID, c.ConcernID)
+
+		// kMed is still unaddressed.
+		err = r.FinishDrafting()
+		require.ErrorContains(t, err, kMed.ID)
+		require.NotContains(t, err.Error(), kHigh.ID)
+
+		// Dismiss kMed without a comment.
+		dismissed, err := r.DismissConcern(kMed.ID, "handled by caller", false)
+		require.NoError(t, err)
+		require.True(t, dismissed.Hidden())
+
+		// Low concern k3 does not block FinishDrafting.
+		require.NoError(t, r.FinishDrafting())
+		require.Equal(t, review.Walkthrough, r.Phase)
+
+		// Dismissed concern stays hidden in step 2; kept concern stays visible.
+		require.NoError(t, r.Go("2"))
+		require.False(t, r.ShowsConcern(r.Concerns[1]))
+		_, err = r.DismissConcern(kMed.ID, "worth checking", true)
+		require.NoError(t, err)
+		require.False(t, r.Concerns[1].Hidden())
+		require.True(t, r.ShowsConcern(r.Concerns[1]))
+	})
+
+	t.Run("removing a linked comment re-opens the concern", func(t *testing.T) {
+		r := planned(t)
+		k, err := r.AddConcern(review.Concern{Path: "a.go", Line: 2, Severity: "high", Note: "crash"}, files(t))
+		require.NoError(t, err)
+		require.NoError(t, r.FinishReviewing(review.Coverage{"a.go": {Concerns: []string{k.ID}}, "b.go": {Note: "clean"}}, files(t)))
+		c, err := r.AddComment(review.Comment{Path: "a.go", Line: 2, Body: "fix", ConcernID: k.ID}, files(t))
+		require.NoError(t, err)
+		_, err = r.RemoveComment(c.ID)
+		require.NoError(t, err)
+
+		require.ErrorContains(t, r.FinishDrafting(), k.ID)
+	})
+
+	t.Run("dismiss validation and comment linking", func(t *testing.T) {
+		r := planned(t)
+		k, err := r.AddConcern(review.Concern{Path: "a.go", Line: 2, Severity: "medium", Note: "check"}, files(t))
+		require.NoError(t, err)
+
+		_, err = r.DismissConcern(k.ID, "   ", false)
+		require.ErrorContains(t, err, "give a reason")
+		_, err = r.DismissConcern("k99", "reason", false)
+		require.ErrorContains(t, err, "no concern k99")
+		_, err = r.AddComment(review.Comment{Path: "a.go", Line: 2, Body: "x", ConcernID: "k99"}, files(t))
+		require.ErrorContains(t, err, "no concern k99")
+
+		// Drafting a comment from a dismissed concern clears the dismissal.
+		_, err = r.DismissConcern(k.ID, "not sure", false)
+		require.NoError(t, err)
+		require.True(t, r.Concerns[0].Hidden())
+		_, err = r.AddComment(review.Comment{Path: "a.go", Line: 2, Body: "actually fix this", ConcernID: k.ID}, files(t))
+		require.NoError(t, err)
+		require.Empty(t, r.Concerns[0].Dismissed)
+		require.False(t, r.Concerns[0].Hidden())
+
+		r.Phase, r.ReviewURL = review.Submitted, "https://example.test/review/1"
+		_, err = r.DismissConcern(k.ID, "late", false)
+		require.ErrorContains(t, err, "already submitted")
 	})
 }
