@@ -3,13 +3,14 @@
 [agent-inbox](https://github.com/jordanbyron/agent-inbox) can start a review from a pull request link and list it beside your agents. Add prguide to `~/.config/agent-inbox/config.toml` as a harness:
 
 ```toml
-[harnesses.review]
-app    = "prguide"
-start  = ["prguide", "start", "--here", "--session", "{session_id}", "{prompt}"]
-resume = ["prguide", "start", "--here", "--session", "{session_id}"]
+[harnesses.prguide]
+app      = "prguide"
+start    = ["prguide", "start", "--here", "--session", "{session_id}", "{prompt}"]
+resume   = ["prguide", "start", "--here", "--session", "{session_id}"]
+worktree = false
 ```
 
-Make a new agent with the `review` harness, in the repository the pull request belongs to, and paste the link as the prompt. Turn the worktree off in the form. prguide makes its own, and a second one would sit empty.
+Make a new agent with the `prguide` harness, in the repository the pull request belongs to, and paste the link as the prompt. `worktree = false` keeps agent-inbox from making a worktree: prguide checks out the pull request itself, and a second checkout would sit empty.
 
 `--here` runs Hunk in the pane agent-inbox opened, where `prguide start` alone opens a new tab. The command stays until you quit Hunk and reports the review's status to Rex over OSC 7501:
 
