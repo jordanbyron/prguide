@@ -845,18 +845,23 @@ export default function registerGuide(hunk: HunkExtensionAPI) {
     return { ...changeset, files };
   });
 
+  const mobile = process.env.PRGUIDE_MOBILE === "1";
   const placement = hunk.config.placement === "left" ? "left" : "right";
   hunk.registerPane({
     id: "guide",
     title: "Review guide",
     placement,
-    defaultOpen: true,
+    defaultOpen: !mobile,
     width: { preferred: 44, min: 28, fraction: 0.3 },
     component: GuidePane,
   });
 
-  hunk.registerCommand({ id: "togglePane", title: "Toggle the review guide", key: "P" }, (ctx) =>
-    ctx.panes.toggle("guide"),
+  hunk.registerCommand(
+    { id: "togglePane", title: mobile ? "Read the review guide" : "Toggle the review guide", key: "P" },
+    (ctx) => {
+      if (mobile) void runAndReport(ctx, ["plan", "current", "--pane"]);
+      else ctx.panes.toggle("guide");
+    },
   );
   hunk.registerCommand({ id: "next", title: "Next review step", key: ">" }, (ctx) => {
     void runAndReport(ctx, ["step", "show", "next", "--quiet"]);

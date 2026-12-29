@@ -249,3 +249,12 @@ func (c Config) EditorCommand(getenv func(string) string) string {
 	}
 	return "vi"
 }
+
+// UseMobileLayout keeps the width of the tab for each task. Leave part of
+// the diff exposed so the person can tap back into it to dismiss the guide.
+func (c *Config) UseMobileLayout() {
+	c.Layout.Guide, c.Layout.Editor = "float", "float"
+	c.Layout.Float, c.Layout.FloatRatio = "bottom", 75
+	c.Layout.Reviewer, c.Layout.ReviewerRatio = "below", 25
+	c.Viewer.Args = append(c.Viewer.Args, "--mode", "unified", "--wrap", "--no-sidebar", "--no-line-numbers", "--no-hunk-headers")
+}
