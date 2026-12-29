@@ -40,6 +40,14 @@ prguide start 1234 --guide claude --reviewer codex
 
 Close the tab whenever you like. Running `prguide start <pr>` again picks up where you left off. `prguide clean <pr>` deletes the review.
 
+## Reviewing on iPhone
+
+In Rex on iOS, run `prguide start 1234 --mobile`. Set a comfortable **Font Size** in Rex under **Settings → Terminal**. The diff wraps in a single column with line numbers and side panes hidden. The guide chat, editor and posting prompt use the full width of the tab.
+
+Press `P` to read the overview, current step or final summary in a scrollable snapshot (requires `less` on the host). Press `q` to return to the diff, then `>` or `<` to change steps. Press `A` for chat. Tap the exposed diff and press `A` again to hide chat.
+
+Use `--mobile` each time you start or resume on the phone, including with `--here`. Omit it on desktop to return to your configured layout.
+
 ## Docs
 
 - [Walkthrough and keys](docs/walkthrough.md) walks through a real review with screenshots, plus every Hunk keybinding and how to rebind them.

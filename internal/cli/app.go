@@ -179,6 +179,9 @@ func (a *App) open(ctx context.Context) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
+	if loadPanes(folder).Mobile || a.Getenv("PRGUIDE_MOBILE") == "1" {
+		cfg.UseMobileLayout()
+	}
 	return &session{folder: folder, store: store, cfg: cfg, prompts: library, viewer: a.NewViewer(folder.Worktree())}, nil
 }
 

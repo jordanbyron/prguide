@@ -1250,6 +1250,11 @@ func TestChatFocusesAndPrefillsTheGuide(t *testing.T) {
 	}
 
 	const floatingPanes = `{"viewer":"v-1","guide":"g-1","guideLayer":"layer-1"}`
+	t.Run("mobile guide keeps its width when reopened", func(t *testing.T) {
+		calls, err := runChat(t, `{"viewer":"v-1","guide":"g-1","guideLayer":"layer-1","mobile":true}`, "minimized", "show")
+		require.NoError(t, err)
+		require.JSONEq(t, `{"layer_id":"layer-1","bounds":[0,0.25,1,0.75]}`, calls[0][6])
+	})
 	const splitPanes = `{"viewer":"v-1","guide":"g-1"}`
 
 	t.Run("floating draft handoff shows layer and types without Return", func(t *testing.T) {
@@ -1963,4 +1968,23 @@ func TestVerificationErrors(t *testing.T) {
 		_, err := h.run("", "concern", "verify", "k1", "--run", "--verifier", "claude")
 		require.ErrorContains(t, err, "without recording a verdict for k1")
 	})
+}
+
+func TestCurrentGuidePage(t *testing.T) {
+	h := newHarness(t)
+	page := func() string { return h.must("", "plan", "current") }
+	require.Contains(t, page(), "Waiting for the plan")
+	h.must(plan, "plan", "set")
+	overview := page()
+	require.Contains(t, overview, "Adds two and six.")
+	require.Contains(t, overview, "2. Six")
+	h.must("", "step", "show", "next")
+	step := page()
+	require.Contains(t, step, "Step 1 of 2: Two")
+	require.Contains(t, step, "a.go")
+	require.NotContains(t, step, "b.go")
+	require.Equal(t, 1, h.review().Current)
+	h.must("", "wrapup", "--quiet")
+	h.must("Looks good.", "summary", "set")
+	require.Contains(t, page(), "Looks good.")
 }

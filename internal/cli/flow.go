@@ -12,6 +12,7 @@ import (
 
 	"github.com/jordanbyron/prguide/internal/diff"
 	"github.com/jordanbyron/prguide/internal/review"
+	"github.com/jordanbyron/prguide/internal/rex"
 )
 
 func (a *App) contextCommand() *cobra.Command {
@@ -218,6 +219,39 @@ func writeThreadComment(w io.Writer, c review.ThreadComment) {
 
 func (a *App) planCommand() *cobra.Command {
 	cmd := &cobra.Command{Use: "plan", Short: "Save or show the walkthrough plan"}
+	var pane bool
+	current := &cobra.Command{
+		Use: "current", Short: "Read the current page of the review guide", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			s, err := a.open(ctx)
+			if err != nil {
+				return err
+			}
+			if pane {
+				viewer := a.Getenv("REX_BLOCK")
+				if viewer == "" {
+					return fmt.Errorf("opening the guide needs a Rex pane")
+				}
+				page := rex.Pane{
+					Label: "Review guide", Dir: s.folder.Worktree(),
+					Env:     map[string]string{"PRGUIDE_REVIEW": s.folder.Dir},
+					Command: []string{"sh", "-c", `"$0" plan current | LESS= LESSSECURE=1 less -~ -P' q  Back to diff '`, a.Self},
+				}
+				split := rex.Split{Anchor: viewer, Ratio: s.cfg.Layout.EditorRatio, Focus: true}
+				_, err = a.runFloating(ctx, page, split, s.cfg.Layout.FloatBounds())
+				return err
+			}
+			r, err := s.store.Load()
+			if err != nil {
+				return err
+			}
+			printGuidePage(a.Stdout, r)
+			return nil
+		},
+	}
+	current.Flags().BoolVar(&pane, "pane", false, "open over the diff in Rex")
+	cmd.AddCommand(current)
 	cmd.AddCommand(&cobra.Command{
 		Use:   "set",
 		Short: "Save the plan read as JSON from standard input",
@@ -452,4 +486,30 @@ func parseLocation(arg string) (string, int, error) {
 		return "", 0, fmt.Errorf("%q is not path:line", arg)
 	}
 	return arg[:i], line, nil
+}
+
+func printGuidePage(w io.Writer, r *review.Review) {
+	phase := effectivePhase(r)
+	write(w, "#%d  %s\n\n", r.PR.Number, phase)
+	switch phase {
+	case review.Planning:
+		write(w, "%s\n\nWaiting for the plan.\n", r.PR.Title)
+	case review.WrapUp, review.Submitted:
+		if r.Summary == "" {
+			write(w, "Waiting for the summary.\n")
+		} else {
+			write(w, "%s\n", r.Summary)
+		}
+		printApprovedComments(w, r.Approved())
+		if r.Phase == review.Submitted {
+			write(w, "\n%s\n", r.ReviewURL)
+		}
+	default:
+		printStep(w, r, r.Current)
+		if r.Current == 0 {
+			for i, step := range r.Steps {
+				write(w, "\n%d. %s\n", i+1, step.Title)
+			}
+		}
+	}
 }

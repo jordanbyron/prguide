@@ -28,6 +28,7 @@ import (
 // panes records the Rex panes a review opened, so a later command can reach
 // the guide or split the editor beside the viewer.
 type panes struct {
+	Mobile bool   `json:"mobile,omitempty"`
 	Viewer string `json:"viewer"`
 	Guide  string `json:"guide,omitempty"`
 	// GuideLayer is the floating layer the guide sits in, when it floats.
@@ -48,7 +49,7 @@ func loadPanes(folder workspace.Review) panes {
 func (a *App) startCommand() *cobra.Command {
 	var guide, reviewer, depth string
 	var lenses []string
-	var noLaunch, restart, here bool
+	var noLaunch, restart, here, mobile bool
 	var sessionID string
 	cmd := &cobra.Command{
 		Use:   "start [pull-request]",
@@ -165,7 +166,6 @@ request picks that review up.`,
 					return fmt.Errorf("saving the session id: %w", err)
 				}
 			}
-			s := &session{folder: folder, store: store, cfg: cfg, prompts: library}
 
 			extensionPath, err := hunk.WriteExtension(folder.Extension())
 			if err != nil {
@@ -176,19 +176,29 @@ request picks that review up.`,
 				"PRGUIDE_BIN":    a.Self,
 				"PATH":           filepath.Dir(a.Self) + string(os.PathListSeparator) + a.Getenv("PATH"),
 			}
+			if mobile {
+				cfg.UseMobileLayout()
+				env["PRGUIDE_MOBILE"] = "1"
+			}
 			viewerPane := rex.Pane{
 				Label: fmt.Sprintf("PR #%d", pr.Number), Dir: folder.Worktree(), Env: env,
 				Command: hunk.Command(pr.BaseSHA, pr.HeadSHA, extensionPath, cfg.Viewer.Args),
 			}
 			if noLaunch {
-				write(a.Stdout, "Review ready in %s\nOpen the viewer with:\n  cd %s && PRGUIDE_REVIEW=%s PRGUIDE_BIN=%s %s\n",
-					folder.Dir, folder.Worktree(), folder.Dir, a.Self, strings.Join(viewerPane.Command, " "))
+				prefix := ""
+				if mobile {
+					prefix = "PRGUIDE_MOBILE=1 "
+				}
+				write(a.Stdout, "Review ready in %s\nOpen the viewer with:\n  cd %s && %sPRGUIDE_REVIEW=%s PRGUIDE_BIN=%s %s\n",
+					folder.Dir, folder.Worktree(), prefix, folder.Dir, a.Self, strings.Join(viewerPane.Command, " "))
 				return nil
 			}
+			s := &session{folder: folder, store: store, cfg: cfg, prompts: library}
 			opened, err := a.launch(ctx, s, r, viewerPane, env, viewerBlock)
 			if err != nil {
 				return err
 			}
+			opened.Mobile = mobile
 			data, _ := json.MarshalIndent(opened, "", "  ")
 			if err := os.WriteFile(panesPath(folder), data, 0o644); err != nil {
 				return fmt.Errorf("saving the panes: %w", err)
@@ -205,6 +215,7 @@ request picks that review up.`,
 	cmd.Flags().StringSliceVar(&lenses, "lens", nil, "what to look for, such as bugs,design,questions (default from config, or asked)")
 	cmd.Flags().StringVar(&depth, "depth", "", "how hard to look: quick, standard or deep (default from config, or asked)")
 	cmd.Flags().BoolVar(&noLaunch, "no-launch", false, "prepare the review without opening any panes")
+	cmd.Flags().BoolVar(&mobile, "mobile", false, "wrap the diff and use full-width panes for phones (P reads the current step)")
 	cmd.Flags().BoolVar(&here, "here", false, "run the viewer in this pane and stay until it closes, reporting status to Rex")
 	cmd.Flags().StringVar(&sessionID, "session", "", "an id to know this review by; given alone, it picks that review up")
 	cmd.Flags().BoolVar(&restart, "restart", false, "discard the saved review and begin again")

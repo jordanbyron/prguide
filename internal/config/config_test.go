@@ -116,3 +116,15 @@ verify = ["claude", "-p", "--model", "haiku", "{prompt}"]
 	require.NoError(t, err)
 	require.False(t, neverCfg.Review.VerifyEnabled("deep"))
 }
+
+func TestMobileLayout(t *testing.T) {
+	cfg := config.Default()
+	cfg.Layout.Guide, cfg.Layout.Editor, cfg.Layout.Reviewer = "left", "right", "right"
+	cfg.Viewer.Args = []string{"--theme", "dark"}
+	cfg.UseMobileLayout()
+	require.Equal(t, "float", cfg.Layout.Guide)
+	require.Equal(t, "float", cfg.Layout.Editor)
+	require.Equal(t, "below", cfg.Layout.Reviewer)
+	require.Equal(t, [4]float64{0, 0.25, 1, 0.75}, cfg.Layout.FloatBounds())
+	require.Equal(t, []string{"--theme", "dark", "--mode", "unified", "--wrap", "--no-sidebar", "--no-line-numbers", "--no-hunk-headers"}, cfg.Viewer.Args)
+}
