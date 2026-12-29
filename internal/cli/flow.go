@@ -326,6 +326,10 @@ func changeLine(ch review.Change) string {
 }
 
 func printStep(w io.Writer, r *review.Review, number int) {
+	printStepWithConcerns(w, r, number, func(c review.Concern) bool { return c.Step == number && !c.Hidden() })
+}
+
+func printStepWithConcerns(w io.Writer, r *review.Review, number int, visible func(review.Concern) bool) {
 	if number == 0 {
 		write(w, "Overview\n\n%s\n", r.Overview)
 		return
@@ -342,7 +346,7 @@ func printStep(w io.Writer, r *review.Review, number int) {
 		write(w, "  %s\n", changeLine(ch))
 	}
 	for _, c := range r.Concerns {
-		if c.Step == number && !c.Hidden() {
+		if visible(c) {
 			write(w, "  %s\n", concernLine(c))
 		}
 	}
@@ -495,17 +499,27 @@ func printGuidePage(w io.Writer, r *review.Review) {
 	case review.Planning:
 		write(w, "%s\n\nWaiting for the plan.\n", r.PR.Title)
 	case review.WrapUp, review.Submitted:
-		if r.Summary == "" {
+		write(w, "Checks: %s\n\n", checksLine(r.PR.Checks))
+		if r.Summary == "" && phase == review.WrapUp {
 			write(w, "Waiting for the summary.\n")
 		} else {
 			write(w, "%s\n", r.Summary)
 		}
-		printApprovedComments(w, r.Approved())
+		approved := r.Approved()
+		printApprovedComments(w, approved)
+		if len(r.Comments) > len(approved) {
+			write(w, "\n## Pending comments (excluded)\n")
+			for _, c := range r.Comments {
+				if !c.Approved {
+					write(w, "\n%s\n", commentLine(c))
+				}
+			}
+		}
 		if r.Phase == review.Submitted {
 			write(w, "\n%s\n", r.ReviewURL)
 		}
 	default:
-		printStep(w, r, r.Current)
+		printStepWithConcerns(w, r, r.Current, r.ShowsConcern)
 		if r.Current == 0 {
 			for i, step := range r.Steps {
 				write(w, "\n%d. %s\n", i+1, step.Title)
